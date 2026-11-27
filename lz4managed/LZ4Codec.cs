@@ -1,0 +1,107 @@
+using LZ4Managed.Internal;
+
+namespace LZ4Managed;
+
+/// <summary>
+/// Fully managed implementation of the LZ4 block format, ported from the reference C implementation (lz4.c, lz4hc.c).
+/// Compressed output is byte-identical to the native library for the same input and parameters.
+/// </summary>
+public static unsafe class LZ4Codec
+{
+    /// <summary>LZ4_MAX_INPUT_SIZE</summary>
+    public const int MaxInputSize = 0x7E000000;
+
+    /// <summary>Default acceleration of <see cref="Compress"/> (LZ4_ACCELERATION_DEFAULT).</summary>
+    public const int DefaultAcceleration = LZ4Fast.ACCELERATION_DEFAULT;
+
+    /// <summary>Maximum effective acceleration ; larger values are capped (LZ4_ACCELERATION_MAX).</summary>
+    public const int MaxAcceleration = LZ4Fast.ACCELERATION_MAX;
+
+    /// <summary>Lowest compression level selecting a high compression strategy (LZ4HC_CLEVEL_MIN).</summary>
+    public const int HCMinLevel = LZ4HC.CLEVEL_MIN;
+
+    /// <summary>Default high compression level (LZ4HC_CLEVEL_DEFAULT).</summary>
+    public const int HCDefaultLevel = LZ4HC.CLEVEL_DEFAULT;
+
+    /// <summary>First level using the optimal parser (LZ4HC_CLEVEL_OPT_MIN).</summary>
+    public const int HCOptMinLevel = LZ4HC.CLEVEL_OPT_MIN;
+
+    /// <summary>Maximum high compression level (LZ4HC_CLEVEL_MAX).</summary>
+    public const int HCMaxLevel = LZ4HC.CLEVEL_MAX;
+
+    /// <summary>
+    /// Maximum compressed size in worst case scenario (LZ4_compressBound()),
+    /// or 0 if <paramref name="inputSize"/> is negative or larger than <see cref="MaxInputSize"/>.
+    /// </summary>
+    public static int CompressBound(int inputSize) =>
+        (uint)inputSize > (uint)MaxInputSize ? 0 : inputSize + (inputSize / 255) + 16;
+
+    /// <summary>
+    /// Compresses <paramref name="source"/> into <paramref name="destination"/> (LZ4_compress_fast()).
+    /// Compression is guaranteed to succeed if destination.Length &gt;= <see cref="CompressBound"/>(source.Length).
+    /// </summary>
+    /// <param name="acceleration">1 (default) for best ratio ; each step increases speed (about +3%) and reduces ratio.
+    /// Values &lt; 1 select the default, values &gt; <see cref="MaxAcceleration"/> are capped.</param>
+    /// <returns>Number of bytes written into destination, or 0 if it doesn't fit.</returns>
+    public static int Compress(ReadOnlySpan<byte> source, Span<byte> destination, int acceleration = DefaultAcceleration)
+    {
+        fixed (byte* src = source)
+        fixed (byte* dst = destination)
+        {
+            return LZ4Fast.Compress(src, dst, source.Length, destination.Length, acceleration);
+        }
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="source"/> with the high compression algorithms (LZ4_compress_HC()).
+    /// </summary>
+    /// <param name="level">2 to 12 : 2 = lz4mid, 3-9 = hash chain, 10-12 = optimal parser.
+    /// Values &lt; 1 select <see cref="HCDefaultLevel"/>, 1 behaves as 2, values &gt; 12 are capped.</param>
+    /// <param name="favorDecompressionSpeed">Equivalent of LZ4_favorDecompressionSpeed() : levels 10-12 only,
+    /// trades some ratio for faster decompression.</param>
+    /// <returns>Number of bytes written into destination, or 0 if it doesn't fit.</returns>
+    public static int CompressHC(ReadOnlySpan<byte> source, Span<byte> destination, int level = HCDefaultLevel,
+        bool favorDecompressionSpeed = false)
+    {
+        fixed (byte* src = source)
+        fixed (byte* dst = destination)
+        {
+            return LZ4HC.Compress(src, dst, source.Length, destination.Length, level, favorDecompressionSpeed);
+        }
+    }
+
+    /// <summary>
+    /// Decompresses a full LZ4 block (LZ4_decompress_safe()).
+    /// Safe against malformed input : never reads or writes outside of the provided spans.
+    /// </summary>
+    /// <returns>Number of bytes decompressed into destination (necessarily &lt;= destination.Length),
+    /// or a negative value if the block is malformed (-1), doesn't fit into destination (-2),
+    /// or references data outside of it (-3).</returns>
+    public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination)
+    {
+        fixed (byte* src = source)
+        fixed (byte* dst = destination)
+        {
+            return LZ4Decoder.DecompressSafe(src, dst, source.Length, destination.Length);
+        }
+    }
+
+    /// <summary>Convenience helper : compresses into a new array of the exact compressed size.</summary>
+    public static byte[] Compress(ReadOnlySpan<byte> source, int acceleration = DefaultAcceleration)
+    {
+        byte[] buffer = GC.AllocateUninitializedArray<byte>(CompressBound(source.Length));
+        int size = Compress(source, buffer, acceleration);
+        return buffer.AsSpan(0, size).ToArray();
+    }
+
+    /// <summary>Convenience helper : decompresses a block of known decompressed size into a new array.</summary>
+    /// <exception cref="InvalidDataException">The block is malformed, or its size is not <paramref name="decompressedSize"/>.</exception>
+    public static byte[] Decompress(ReadOnlySpan<byte> source, int decompressedSize)
+    {
+        byte[] result = GC.AllocateUninitializedArray<byte>(decompressedSize);
+        int size = Decompress(source, result);
+        if (size != decompressedSize)
+            throw new InvalidDataException(size < 0 ? $"Malformed LZ4 block (error {size})" : "Unexpected decompressed size");
+        return result;
+    }
+}

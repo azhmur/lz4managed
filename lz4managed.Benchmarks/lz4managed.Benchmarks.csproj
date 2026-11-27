@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PlatformTarget>x64</PlatformTarget>
+    <Optimize>true</Optimize>
+    <RootNamespace>LZ4Managed.Benchmarks</RootNamespace>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\lz4managed\lz4managed.csproj" />
+    <Compile Include="..\shared\*.cs" Link="shared\%(Filename)%(Extension)" />
+    <None Include="..\native\bin\lz4native.dll" Link="lz4native.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="BuildNativeLz4" BeforeTargets="BeforeBuild" Condition="!Exists('..\native\bin\lz4native.dll')">
+    <Exec Command="&quot;$(MSBuildThisFileDirectory)..\native\build-native.cmd&quot;" />
+  </Target>
+
+</Project>

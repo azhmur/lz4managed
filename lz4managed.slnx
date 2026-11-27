@@ -1,3 +1,5 @@
 <Solution>
   <Project Path="lz4managed/lz4managed.csproj" />
+  <Project Path="lz4managed.Tests/lz4managed.Tests.csproj" />
+  <Project Path="lz4managed.Benchmarks/lz4managed.Benchmarks.csproj" />
 </Solution>
