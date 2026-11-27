@@ -61,9 +61,16 @@ projects build automatically on first build).
 ```
 git submodule update --init
 dotnet test  lz4managed.Tests -c Release
-dotnet run   --project lz4managed.Benchmarks -c Release            # full run, writes benchmark-results.md
-dotnet run   --project lz4managed.Benchmarks -c Release -- --quick # shorter trials
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *                 # all BenchmarkDotNet benchmarks
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *CompressHC*      # one class : CompressFast, CompressHC, Decompress
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter * --job short     # quicker, less precise
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter * --inProcess --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~5 min run used for benchmark-results.md
 ```
+
+The benchmarks use [BenchmarkDotNet](https://benchmarkdotnet.org). Each class (`CompressFast`, `CompressHC`, `Decompress`)
+runs over 7 data sets, with native as the baseline. The `Ratio` column is managed time relative to native, and `MB/s`
+is throughput on uncompressed data. Before measuring, setup checks that the managed output is identical to native.
+Reports are written to `BenchmarkDotNet.Artifacts/results/` (GitHub markdown included).
 
 ### Validation tests
 
@@ -84,14 +91,15 @@ All 62 tests pass.
 
 ## Benchmark results
 
-Full table: [benchmark-results.md](benchmark-results.md). Test machine: i7-12700K, .NET 11, native built with MSVC x64 `/O2 /GL`.
-Each figure is the best of 7 trials; native and managed trials alternate.
+Full tables: [benchmark-results.md](benchmark-results.md). These come from a short BenchmarkDotNet run (in-process,
+3 iterations of about 100 ms per case), so treat them as indicative. Test machine: i7-12700K, .NET 11, native built with MSVC x64 `/O2 /GL`.
 
-| Operation | Managed speed vs native |
-|---|---|
-| compress fast (acceleration 1 / 8) | 91–98% |
-| compress HC 2 / 9 / 12 | 97–116% (on par) |
-| decompress | 99–111% (on par) |
+| Operation | Managed time vs native (lower is better) | Typical throughput (MB/s) |
+|---|---|---|
+| compress fast, acceleration 1 | −1% to +5% | 640–1170 (23,000 on random data) |
+| compress fast, acceleration 8 | 0% to +9% | 780–1870 |
+| compress HC 2 / 9 / 12 | −17% to +5% (HC 12 is mostly faster) | 2: 260–400, 9: 40–160, 12: 20–72 |
+| decompress | −9% to +5% | 4,400–6,600 (30,000 on random data) |
 
 The native HC baseline reuses an initialized state (`LZ4_initStreamHC` + `LZ4_compress_HC_extStateHC_fastReset`).
 Plain `LZ4_compress_HC()` allocates its state on every call (`LZ4HC_HEAPMODE=1` by default), which makes it up to
