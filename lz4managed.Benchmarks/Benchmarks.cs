@@ -7,7 +7,13 @@ namespace LZ4Managed.Benchmarks;
 // Native (lz4native.dll, MSVC x64 /O2 /GL build of the lz4 submodule) is the baseline :
 // the Ratio column is managed time / native time, the MB/s column is the throughput on uncompressed data.
 
-public abstract class CodecBenchmarkBase
+/// <summary>A benchmark reporting the bytes of uncompressed data processed by one operation (MB/s column).</summary>
+public interface IThroughputBenchmark
+{
+    long ProcessedBytes { get; }
+}
+
+public abstract class CodecBenchmarkBase : IThroughputBenchmark
 {
     [ParamsSource(nameof(DataSetNames))]
     public string DataSet { get; set; } = "";
@@ -28,16 +34,7 @@ public abstract class CodecBenchmarkBase
     }
 
     /// <summary>Bytes of uncompressed data processed by one operation (used by the MB/s column).</summary>
-    public static long ProcessedBytes(Type benchmarkType, string dataSet, IReadOnlyDictionary<string, object?> parameters)
-    {
-        var instance = (CodecBenchmarkBase)Activator.CreateInstance(benchmarkType)!;
-        foreach (var (name, value) in parameters)
-        {
-            benchmarkType.GetProperty(name)?.SetValue(instance, value);
-        }
-
-        return DataSets.Get(dataSet).Size(instance.MaxBytes);
-    }
+    public long ProcessedBytes => DataSets.Get(DataSet).Size(MaxBytes);
 }
 
 /// <summary>LZ4_compress_fast() vs LZ4Codec.Compress().</summary>

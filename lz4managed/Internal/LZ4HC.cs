@@ -43,12 +43,12 @@ internal static unsafe class LZ4HC
     /// <summary>Returned by EncodeSequence / EncodeLastLiterals when dst is too small (limitedOutput).</summary>
     private const nint Overflow = -1;
 
-    private enum Strategy
+    internal enum Strategy
     {
         Mid, HC, Opt
     }
 
-    private readonly struct CParams(Strategy strat, int nbSearches, int targetLength, int nbSearchesSeq)
+    internal readonly struct CParams(Strategy strat, int nbSearches, int targetLength, int nbSearchesSeq)
     {
         public readonly Strategy Strat = strat;
         public readonly int NbSearches = nbSearches;
@@ -87,7 +87,7 @@ internal static unsafe class LZ4HC
     // ---------------------------------------------------------------- state
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Optimal
+    internal struct Optimal
     {
         public int Price;
         public int Off;
@@ -103,7 +103,7 @@ internal static unsafe class LZ4HC
     }
 
     /// <summary>LZ4HC_CCtx_internal (without prefixStart, passed as prefixPtr, nor the dictionary related fields).</summary>
-    private struct Ctx
+    internal struct Ctx
     {
         public uint* HashTable;
         public ushort* ChainTable;
@@ -114,8 +114,11 @@ internal static unsafe class LZ4HC
         public Optimal* Opt;
     }
 
-    /// <summary>Per-thread working memory : tables (256 KB) and optimal parser buffer (64 KB), allocated once, pinned.</summary>
-    private sealed class Workspace
+    /// <summary>
+    /// Working memory : tables (256 KB) and optimal parser buffer (64 KB), pinned.
+    /// Single-shot compression uses one per thread ; each frame encoder stream owns one.
+    /// </summary>
+    internal sealed class Workspace
     {
         public readonly uint[] HashTable = GC.AllocateUninitializedArray<uint>(HASHTABLESIZE, pinned: true);
         public readonly ushort[] ChainTable = GC.AllocateUninitializedArray<ushort>(MAXD, pinned: true);
@@ -190,15 +193,219 @@ internal static unsafe class LZ4HC
             ctx.FavorDecSpeed = favorDecSpeed;
             ctx.Opt = opt;
 
-            CParams cParam = GetCLevelParams(compressionLevel);
-            return cParam.Strat switch
-            {
-                Strategy.Mid => MidCompress(ref ctx, ref src, ref dst, srcSize, dstCapacity, limit),
-                Strategy.HC => CompressHashChain(ref ctx, ref src, ref dst, srcSize, dstCapacity, cParam.NbSearches, limit),
-                _ => CompressOptimal(ref ctx, ref src, ref dst, srcSize, dstCapacity,
-                        cParam.NbSearches, cParam.NbSearchesSeq, cParam.TargetLength, limit, favorDecSpeed),
-            };
+            return CompressWithStrategy(ref ctx, GetCLevelParams(compressionLevel), ref src, ref src, ref dst, srcSize, dstCapacity, limit);
         }
+    }
+
+    /// <summary>LZ4HC_compress_generic_internal() : runs the strategy of the level, for input [src, src + srcSize) of prefix prefixPtr.</summary>
+    private static int CompressWithStrategy(ref Ctx ctx, CParams cParam, ref byte prefixPtr, ref byte src, ref byte dst,
+        int srcSize, int dstCapacity, bool limit)
+    {
+        return cParam.Strat switch
+        {
+            Strategy.Mid => MidCompress(ref ctx, ref prefixPtr, ref src, ref dst, srcSize, dstCapacity, limit),
+            Strategy.HC => CompressHashChain(ref ctx, ref prefixPtr, ref src, ref dst, srcSize, dstCapacity, cParam.NbSearches, limit),
+            _ => CompressOptimal(ref ctx, ref prefixPtr, ref src, ref dst, srcSize, dstCapacity,
+                    cParam.NbSearches, cParam.NbSearchesSeq, cParam.TargetLength, limit, ctx.FavorDecSpeed),
+        };
+    }
+
+    // ---------------------------------------------------------------- frames (LZ4F_compressFrame())
+
+    /// <summary>
+    /// HC state of a frame (LZ4F_compressFrame()) : an extended LZ4_streamHC_t, zeroed at frame start (LZ4F_initLZ4State()),
+    /// kept across the blocks of the frame. Its tables are those of a <see cref="Workspace"/>, which must remain alive.
+    /// Linked blocks : HC indexes are frame positions + <see cref="IndexDelta"/> (64 KB at frame start).
+    /// </summary>
+    internal struct FrameState
+    {
+        internal Ctx Ctx;
+        internal CParams Params;
+        internal uint EndIndex;      // independent blocks : dictLimit + (end - prefixStart) of the previous block
+        internal bool Started;       // linked blocks : LZ4HC_init_internal() done (first block)
+        internal long IndexDelta;    // linked blocks : HC index of frame position p = p + IndexDelta
+        internal long PrefixStart;   // linked blocks : frame position of prefixStart (0, or the dictionary reloaded at 2 GB)
+    }
+
+    /// <summary>LZ4F_initLZ4State() + LZ4F_startStream(), on the per-thread workspace (one-shot compression).</summary>
+    public static void BeginFrame(ref FrameState state, int compressionLevel, bool favorDecSpeed) =>
+        BeginFrame(ref state, t_workspace ??= new Workspace(), compressionLevel, favorDecSpeed);
+
+    /// <summary>LZ4F_initLZ4State() + LZ4F_startStream() : zeroed tables, compression level, favorDecSpeed.</summary>
+    public static void BeginFrame(ref FrameState state, Workspace ws, int compressionLevel, bool favorDecSpeed)
+    {
+        state = default;
+        // pinned arrays (pinned object heap) : their address is stable
+        state.Ctx.HashTable = (uint*)AsPointer(ref MemoryMarshal.GetArrayDataReference(ws.HashTable));
+        state.Ctx.ChainTable = (ushort*)AsPointer(ref MemoryMarshal.GetArrayDataReference(ws.ChainTable));
+        state.Ctx.Opt = (Optimal*)AsPointer(ref MemoryMarshal.GetArrayDataReference(ws.Opt));
+        new Span<uint>(state.Ctx.HashTable, HASHTABLESIZE).Clear();
+        new Span<ushort>(state.Ctx.ChainTable, MAXD).Clear();
+        state.Ctx.DictLimit = 0;
+        state.Ctx.LowLimit = 0;
+        state.Ctx.NextToUpdate = 0;
+        state.Ctx.FavorDecSpeed = favorDecSpeed;
+        state.EndIndex = 0;
+
+        // LZ4_setCompressionLevel()
+        if (compressionLevel < 1)
+        {
+            compressionLevel = CLEVEL_DEFAULT;
+        }
+
+        state.Params = GetCLevelParams(Math.Min(compressionLevel, CLEVEL_MAX));
+    }
+
+    /// <summary>
+    /// LZ4F_compressBlockHC_continue() : LZ4_compress_HC_continue() on consecutive blocks of a frame.
+    /// The stream starts at the first block (LZ4HC_init_internal() : indexes from 64 KB), and continues in prefix mode :
+    /// the prefix is the frame start, all previous blocks are history (within LZ4_DISTANCE_MAX).
+    /// The history in memory can be limited to a window : <paramref name="window"/> holds the frame from position
+    /// <paramref name="windowPos"/> to the end of the block (at <paramref name="blockPos"/>), and must start at or before
+    /// <see cref="HistoryStart"/> of the previous block. When indexes would exceed 2 GB, the stream restarts from the last
+    /// 64 KB as dictionary (LZ4_loadDictHC()), as native.
+    /// </summary>
+    public static int CompressLinkedBlock(ref FrameState state, ref byte window, long windowPos, long blockPos, ref byte dst,
+        int blockSize, int dstCapacity)
+    {
+        if (!state.Started)
+        {
+            // LZ4HC_init_internal() : prefixStart == first block
+            state.Started = true;
+            state.PrefixStart = blockPos;
+            state.IndexDelta = (64 * KB) - blockPos;
+            state.Ctx.DictLimit = 64 * KB;
+            state.Ctx.LowLimit = 64 * KB;
+            state.Ctx.NextToUpdate = 64 * KB;
+        }
+        else if (blockPos + state.IndexDelta > 1L << 31)
+        {
+            // Check overflow : (end - prefixStart) + dictLimit > 2 GB
+            LoadDict(ref state, ref window, windowPos, blockPos - (64 * KB), 64 * KB);
+        }
+
+        if ((uint)blockSize > (uint)LZ4Codec.MaxInputSize || dstCapacity < 1)
+        {
+            return 0;
+        }
+
+        if (blockSize == 0)
+        {
+            dst = 0;
+            return 1;
+        }
+
+        // prefix : the window start, or prefixStart if later (no position before it is referenced)
+        long prefixPos = Math.Max(windowPos, state.PrefixStart);
+        state.Ctx.DictLimit = (uint)(prefixPos + state.IndexDelta);
+        ref byte prefixPtr = ref Add(ref window, (nint)(prefixPos - windowPos));
+        bool limit = dstCapacity < LZ4Codec.CompressBound(blockSize);
+        return CompressWithStrategy(ref state.Ctx, state.Params, ref prefixPtr, ref Add(ref window, (nint)(blockPos - windowPos)), ref dst,
+            blockSize, dstCapacity, limit);
+    }
+
+    /// <summary>
+    /// Linked blocks : frame position from which the history must be kept in memory to compress the next block,
+    /// after a block ending at <paramref name="blockEnd"/> : the last 64 KB, and the positions not inserted
+    /// into the hash chains yet (nextToUpdate, which lazy insertion can leave a block behind ; not used by lz4mid).
+    /// </summary>
+    public static long HistoryStart(ref FrameState state, long blockEnd)
+    {
+        long start = blockEnd - (64 * KB);
+        if (state.Started && state.Params.Strat != Strategy.Mid)
+        {
+            start = Math.Min(start, state.Ctx.NextToUpdate - state.IndexDelta);
+        }
+
+        return Math.Max(start, state.Started ? state.PrefixStart : 0);
+    }
+
+    /// <summary>
+    /// LZ4_loadDictHC() : the stream restarts (zeroed tables, same parameters) with the dictionary at frame position
+    /// <paramref name="dictPos"/> (<paramref name="dictSize"/> bytes, within the window) as prefix, indexed from 64 KB.
+    /// </summary>
+    private static void LoadDict(ref FrameState state, ref byte window, long windowPos, long dictPos, int dictSize)
+    {
+        new Span<uint>(state.Ctx.HashTable, HASHTABLESIZE).Clear();
+        new Span<ushort>(state.Ctx.ChainTable, MAXD).Clear();
+        state.PrefixStart = dictPos;
+        state.IndexDelta = (64 * KB) - dictPos;
+        state.Ctx.DictLimit = 64 * KB;
+        state.Ctx.LowLimit = 64 * KB;
+        state.Ctx.NextToUpdate = 64 * KB;
+        ref byte dict = ref Add(ref window, (nint)(dictPos - windowPos));
+        if (state.Params.Strat == Strategy.Mid)
+        {
+            MidFillHTable(ref state.Ctx, ref dict, dictSize);
+        }
+        else if (dictSize >= 4)
+        {
+            Insert(ref state.Ctx, ref dict, ref Add(ref dict, dictSize - 3));   // LZ4HC_Insert(ctx, end - 3)
+        }
+    }
+
+    /// <summary>LZ4MID_fillHTable() : fills the lz4mid hash tables with references into the dictionary (the prefix).</summary>
+    private static void MidFillHTable(ref Ctx ctx, ref byte prefixPtr, int size)
+    {
+        uint* hash4Table = ctx.HashTable;
+        uint* hash8Table = hash4Table + MID_HASHTABLESIZE;
+        uint prefixIdx = ctx.DictLimit;
+        uint target = prefixIdx + (uint)size - MID_HASHSIZE;
+        uint idx = ctx.NextToUpdate;
+        if (size <= MID_HASHSIZE)
+        {
+            return;
+        }
+
+        for (; idx < target; idx += 3)
+        {
+            hash4Table[MidHash4Ptr(ref Add(ref prefixPtr, idx - prefixIdx))] = idx;
+            hash8Table[MidHash8Ptr(ref Add(ref prefixPtr, idx + 1 - prefixIdx))] = idx + 1;
+        }
+
+        idx = (size > (32 * KB) + MID_HASHSIZE) ? target - (32 * KB) : ctx.NextToUpdate;
+        for (; idx < target; idx += 1)
+        {
+            hash8Table[MidHash8Ptr(ref Add(ref prefixPtr, idx - prefixIdx))] = idx;
+        }
+
+        ctx.NextToUpdate = target;
+    }
+
+    /// <summary>
+    /// LZ4F_compressBlockHC() : LZ4_resetStreamHC_fast() then LZ4_compress_HC_extStateHC_fastReset() for each block.
+    /// Tables are not cleared : the indexes of each block start 64 KB beyond the end of the previous one,
+    /// so that its entries are out of reach (LZ4HC_init_internal()), until indexes exceed 1 GB (tables cleared then).
+    /// </summary>
+    public static int CompressIndependentBlock(ref FrameState state, ref byte src, ref byte dst, int blockSize, int dstCapacity)
+    {
+        uint start = state.EndIndex;
+        if (start > 1u << 30)
+        {
+            new Span<uint>(state.Ctx.HashTable, HASHTABLESIZE).Clear();
+            new Span<ushort>(state.Ctx.ChainTable, MAXD).Clear();
+            start = 0;
+        }
+
+        start += 64 * KB;
+        state.Ctx.DictLimit = start;
+        state.Ctx.LowLimit = start;
+        state.Ctx.NextToUpdate = start;
+        state.EndIndex = start + (uint)blockSize;
+
+        if ((uint)blockSize > (uint)LZ4Codec.MaxInputSize || dstCapacity < 1)
+        {
+            return 0;
+        }
+
+        if (blockSize == 0)
+        {
+            dst = 0;
+            return 1;
+        }
+
+        bool limit = dstCapacity < LZ4Codec.CompressBound(blockSize);
+        return CompressWithStrategy(ref state.Ctx, state.Params, ref src, ref src, ref dst, blockSize, dstCapacity, limit);
     }
 
     // ---------------------------------------------------------------- encoding
@@ -341,7 +548,7 @@ internal static unsafe class LZ4HC
         return 0;   // pos >= dictIdx impossible : dictIdx == prefixIdx
     }
 
-    private static int MidCompress(ref Ctx ctx, ref byte src, ref byte dst, int srcSize, int maxOutputSize, bool limit)
+    private static int MidCompress(ref Ctx ctx, ref byte prefixPtr, ref byte src, ref byte dst, int srcSize, int maxOutputSize, bool limit)
     {
         uint* hash4Table = ctx.HashTable;
         uint* hash8Table = hash4Table + MID_HASHTABLESIZE;
@@ -353,7 +560,6 @@ internal static unsafe class LZ4HC
         ref byte op = ref dst;
         ref byte oend = ref Add(ref dst, maxOutputSize);
 
-        ref byte prefixPtr = ref src;
         uint prefixIdx = ctx.DictLimit;
         uint ilimitIdx;
         nint written;
@@ -365,7 +571,7 @@ internal static unsafe class LZ4HC
 
         mflimit = srcSize - MFLIMIT;
         matchlimit = ref Subtract(ref iend, LASTLITERALS);
-        ilimitIdx = (uint)(srcSize - MID_HASHSIZE) + prefixIdx;
+        ilimitIdx = (uint)(ByteOffset(ref prefixPtr, ref src) + srcSize - MID_HASHSIZE) + prefixIdx;
 
         // main loop
         while (ByteOffset(ref src, ref ip) <= mflimit)
@@ -788,7 +994,7 @@ internal static unsafe class LZ4HC
 
     // ---------------------------------------------------------------- hash chain (levels 3-9)
 
-    private static int CompressHashChain(ref Ctx ctx, ref byte src, ref byte dst, int inputSize, int maxOutputSize,
+    private static int CompressHashChain(ref Ctx ctx, ref byte prefixPtr, ref byte src, ref byte dst, int inputSize, int maxOutputSize,
         int maxNbAttempts, bool limit)
     {
         bool patternAnalysis = maxNbAttempts > 128;   // levels 9+
@@ -820,7 +1026,7 @@ internal static unsafe class LZ4HC
         // Main Loop
         while (!IsAddressGreaterThan(ref ip, ref mflimit))
         {
-            m1 = InsertAndGetWiderMatch(ref ctx, ref src, ref ip, ref ip, ref matchlimit, MINMATCH - 1, maxNbAttempts, patternAnalysis, false, false);
+            m1 = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref ip, ref ip, ref matchlimit, MINMATCH - 1, maxNbAttempts, patternAnalysis, false, false);
             if (m1.Len < MINMATCH)
             {
                 ip = ref Add(ref ip, 1);
@@ -836,7 +1042,7 @@ internal static unsafe class LZ4HC
             if (m1.Len <= ByteOffset(ref ip, ref mflimit))   // ip + m1.len <= mflimit
             {
                 start2 = ref Add(ref ip, m1.Len - 2);
-                m2 = InsertAndGetWiderMatch(ref ctx, ref src, ref start2, ref ip, ref matchlimit, m1.Len,
+                m2 = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref start2, ref ip, ref matchlimit, m1.Len,
                                             maxNbAttempts, patternAnalysis, false, false);
                 start2 = ref Add(ref start2, m2.Back);
             }
@@ -899,7 +1105,7 @@ internal static unsafe class LZ4HC
                 if (m2.Len <= ByteOffset(ref start2, ref mflimit))   // start2 + m2.len <= mflimit
                 {
                     start3 = ref Add(ref start2, m2.Len - 3);
-                    m3 = InsertAndGetWiderMatch(ref ctx, ref src, ref start3, ref start2, ref matchlimit, m2.Len,
+                    m3 = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref start3, ref start2, ref matchlimit, m2.Len,
                                                 maxNbAttempts, patternAnalysis, false, false);
                     start3 = ref Add(ref start3, m3.Back);
                 }
@@ -1113,7 +1319,7 @@ internal static unsafe class LZ4HC
         return lastPos;
     }
 
-    private static int CompressOptimal(ref Ctx ctx, ref byte source, ref byte dst, int inputSize, int dstCapacity,
+    private static int CompressOptimal(ref Ctx ctx, ref byte prefixPtr, ref byte source, ref byte dst, int inputSize, int dstCapacity,
         int nbSearches, int nbSearchesSeq, int targetLength, bool limit, bool favorDecSpeed)
     {
         Optimal* opt = ctx.Opt;
@@ -1143,7 +1349,7 @@ internal static unsafe class LZ4HC
             int lastSeqPos;   // position of the last sequence to encode
             Match lastSeq;
 
-            Match firstMatch = FindLongestMatch(ref ctx, ref source, ref ip, ref matchlimit, nbSearches, favorDecSpeed);
+            Match firstMatch = FindLongestMatch(ref ctx, ref prefixPtr, ref ip, ref matchlimit, nbSearches, favorDecSpeed);
             if (firstMatch.Len == 0)
             {
                 ip = ref Add(ref ip, 1);
@@ -1192,7 +1398,7 @@ internal static unsafe class LZ4HC
                     nbS = nbSearchesSeq;
                 }
 
-                newMatch = FindLongestMatch(ref ctx, ref source, ref Add(ref ip, cur), ref matchlimit, nbS, favorDecSpeed);
+                newMatch = FindLongestMatch(ref ctx, ref prefixPtr, ref Add(ref ip, cur), ref matchlimit, nbS, favorDecSpeed);
                 if (newMatch.Len == 0)
                 {
                     continue;

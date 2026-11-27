@@ -150,7 +150,16 @@ internal static class LZ4Decoder
     }
 
     /// <summary>LZ4_decompress_safe() : src may be a null reference (returns -1).</summary>
-    public static int DecompressSafe(ref byte src, ref byte dst, int srcSize, int outputSize)
+    public static int DecompressSafe(ref byte src, ref byte dst, int srcSize, int outputSize) =>
+        DecompressSafe(ref src, ref dst, srcSize, outputSize, 0);
+
+    /// <summary>
+    /// LZ4_decompress_safe_usingDict() with the dictionary right before dst (prefix mode, as linked blocks of a frame) :
+    /// matches can reference the <paramref name="prefixSize"/> bytes preceding dst, which must be within the same buffer.
+    /// Equivalent of LZ4_decompress_safe_withSmallPrefix() (prefixSize &lt; 64 KB - 1, lowPrefix = dst - prefixSize),
+    /// and of LZ4_decompress_safe_withPrefix64k() (larger prefixes : offsets &lt;= 65535 can't reach beyond lowPrefix).
+    /// </summary>
+    public static int DecompressSafe(ref byte src, ref byte dst, int srcSize, int outputSize, int prefixSize)
     {
         if (IsNullRef(ref src) || (outputSize < 0))
         {
@@ -178,7 +187,7 @@ internal static class LZ4Decoder
 
         ref byte op = ref dst;
         ref byte oend = ref Add(ref dst, outputSize);
-        ref byte lowPrefix = ref dst;
+        ref byte lowPrefix = ref Subtract(ref dst, prefixSize);
 
         ref byte match = ref dst;   // placeholder (a parameter-derived ref : same ref-safe scope)
         nint offset;

@@ -128,19 +128,76 @@ internal static unsafe class LZ4Fast
         if (srcSize < LZ4_64Klimit)
         {
             return notLimited
-                ? CompressGeneric<ByU16, NotLimited>(table, ref src, ref dst, srcSize, 0, acceleration)
-                : CompressGeneric<ByU16, LimitedOutput>(table, ref src, ref dst, srcSize, dstCapacity, acceleration);
+                ? CompressGeneric<ByU16, NotLimited>(table, ref src, 0, 0, ref dst, srcSize, 0, acceleration)
+                : CompressGeneric<ByU16, LimitedOutput>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration);
         }
+
         return notLimited
-            ? CompressGeneric<ByU32, NotLimited>(table, ref src, ref dst, srcSize, 0, acceleration)
-            : CompressGeneric<ByU32, LimitedOutput>(table, ref src, ref dst, srcSize, dstCapacity, acceleration);
+            ? CompressGeneric<ByU32, NotLimited>(table, ref src, 0, 0, ref dst, srcSize, 0, acceleration)
+            : CompressGeneric<ByU32, LimitedOutput>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration);
     }
 
     /// <summary>
-    /// LZ4_compress_generic_validated() : noDict, noDictIssue, currentOffset == 0 (base == source).
+    /// Compresses one linked block of a frame (LZ4F_compressFrame()) : LZ4_compress_fast_continue() on a stream
+    /// initialized at frame start (LZ4_initStream()), with consecutive blocks. Each block is then compressed
+    /// in prefix mode (withPrefix64k, byU32, noDictIssue, limitedOutput), with all previous blocks as history :
+    /// indexes are positions within the frame (currentOffset == dictSize == position of the block).
+    /// The history in memory can be limited to a window : <paramref name="window"/> holds the frame from position
+    /// <paramref name="windowIndex"/>, at least 64 KB before the block (or from the frame start), up to the end of the block,
+    /// at position <paramref name="blockIndex"/>. Candidates beyond 64 KB are rejected before being read,
+    /// and the catch up of a match can't reach the window start : same output as with the whole frame in memory.
+    /// <paramref name="hashTable"/> (LZ4_HASHTABLESIZE bytes) must be zeroed at frame start, then kept across blocks.
+    /// Indexes must stay below 2 GB (see <see cref="RenormDictT"/>).
+    /// </summary>
+    public static int CompressLinkedBlock(void* hashTable, ref byte window, uint windowIndex, int blockIndex, ref byte dst,
+        int blockSize, int dstCapacity, int acceleration)
+    {
+        acceleration = ClampAcceleration(acceleration);
+        if ((uint)blockSize > (uint)LZ4Codec.MaxInputSize || dstCapacity <= 0)
+        {
+            return 0;
+        }
+
+        if (blockSize == 0)
+        {
+            dst = 0;
+            return 1;
+        }
+
+        return CompressGeneric<ByU32, LimitedOutput>(hashTable, ref window, windowIndex, blockIndex, ref dst, blockSize, dstCapacity, acceleration);
+    }
+
+    /// <summary>
+    /// LZ4_renormDictT() : before compressing <paramref name="nextSize"/> bytes at index <paramref name="currentOffset"/>,
+    /// if indexes would exceed 2 GB, they are shifted down, so that currentOffset becomes 64 KB (older entries are dropped).
+    /// Returns the shift (0 : none), to subtract from the indexes of the caller.
+    /// </summary>
+    public static uint RenormDictT(void* hashTable, uint currentOffset, int nextSize)
+    {
+        if (currentOffset + (uint)nextSize <= 0x80000000U)
+        {
+            return 0;
+        }
+
+        uint delta = currentOffset - (64 * KB);
+        uint* table = (uint*)hashTable;
+        for (int i = 0; i < LZ4_HASHTABLESIZE / sizeof(uint); i++)
+        {
+            table[i] = table[i] < delta ? 0 : table[i] - delta;
+        }
+
+        return delta;
+    }
+
+    /// <summary>
+    /// LZ4_compress_generic_validated() with noDictIssue, and startIndex == currentOffset == the position of the input
+    /// within <paramref name="base"/> : indexes are positions relative to base.
+    /// startIndex == 0 : noDict (single-shot compression).
+    /// startIndex &gt; 0 : withPrefix64k, the preceding bytes of base being the history (lowLimit == base) ;
+    /// the prefix mode tests the distance before comparing candidates, noDict compares first : same result.
     /// Presumes inputSize > 0.
     /// </summary>
-    private static int CompressGeneric<TTable, TOut>(void* hashTable, ref byte source, ref byte dest,
+    private static int CompressGeneric<TTable, TOut>(void* hashTable, ref byte @base, uint baseIndex, int startIndex, ref byte dest,
         int inputSize, int maxOutputSize, int acceleration)
         where TTable : struct, ITableType
         where TOut : struct, IOutputDirective
@@ -148,9 +205,9 @@ internal static unsafe class LZ4Fast
         bool limited = typeof(TOut) == typeof(LimitedOutput);
         bool byU16 = typeof(TTable) == typeof(ByU16);
 
+        ref byte source = ref Add(ref @base, startIndex - (nint)baseIndex);
         ref byte ip = ref source;
-        ref byte @base = ref source;          // startIndex == currentOffset == 0 : indexes are positions within source
-        ref byte lowLimit = ref source;
+        ref byte lowLimit = ref @base;
         ref byte anchor = ref source;
         ref byte iend = ref Add(ref source, inputSize);
         ref byte matchlimit = ref source;     // set after the size check : would precede a small input
@@ -168,11 +225,11 @@ internal static unsafe class LZ4Fast
             goto _last_literals;   // Input too small, no compression (all literals)
         }
 
-        mflimitPlusOne = inputSize - MFLIMIT + 1;
+        mflimitPlusOne = startIndex + inputSize - MFLIMIT + 1;
         matchlimit = ref Subtract(ref iend, LASTLITERALS);
 
         // First Byte
-        PutIndexOnHash<TTable>(0, HashPosition<TTable>(ref ip), hashTable);
+        PutIndexOnHash<TTable>((uint)startIndex, HashPosition<TTable>(ref ip), hashTable);
         ip = ref Add(ref ip, 1);
         forwardH = HashPosition<TTable>(ref ip);
 
@@ -182,7 +239,7 @@ internal static unsafe class LZ4Fast
             // Find a match
             {
                 // forwardIp is tracked as a position : with a large acceleration, it can jump far beyond the input
-                nint forwardIp = ByteOffset(ref @base, ref ip);
+                nint forwardIp = ByteOffset(ref @base, ref ip) + (nint)baseIndex;
                 int step = 1;
                 int searchMatchNb = acceleration << LZ4_skipTrigger;
                 do
@@ -190,7 +247,7 @@ internal static unsafe class LZ4Fast
                     uint h = forwardH;
                     uint curIndex = (uint)forwardIp;
                     uint matchIndex = GetIndexOnHash<TTable>(h, hashTable);
-                    ip = ref Add(ref @base, forwardIp);
+                    ip = ref Add(ref @base, forwardIp - (nint)baseIndex);
                     forwardIp += step;
                     step = searchMatchNb++ >> LZ4_skipTrigger;
 
@@ -199,18 +256,20 @@ internal static unsafe class LZ4Fast
                         goto _last_literals;
                     }
 
-                    match = ref Add(ref @base, matchIndex);
-                    forwardH = HashPosition<TTable>(ref Add(ref @base, forwardIp));
+                    forwardH = HashPosition<TTable>(ref Add(ref @base, forwardIp - (nint)baseIndex));
                     PutIndexOnHash<TTable>(curIndex, h, hashTable);
 
+                    // byU16 with LZ4_DISTANCE_MAX == 65535 : distance can't be exceeded.
+                    // The distance is tested before the candidate is read (order of the prefix mode ; noDict compares first,
+                    // with the same result) : a candidate too far can precede base, where no reference can be formed.
+                    if (!byU16 && (matchIndex + LZ4_DISTANCE_MAX < curIndex))
+                    {
+                        continue;   // too far
+                    }
+
+                    match = ref Add(ref @base, (nint)matchIndex - (nint)baseIndex);
                     if (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip))
                     {
-                        // byU16 with LZ4_DISTANCE_MAX == 65535 : distance can't be exceeded
-                        if (!byU16 && (matchIndex + LZ4_DISTANCE_MAX < curIndex))
-                        {
-                            continue;   // too far
-                        }
-
                         break;   // match found
                     }
                 } while (true);
@@ -298,7 +357,7 @@ internal static unsafe class LZ4Fast
             anchor = ref ip;
 
             // Test end of chunk
-            if (ByteOffset(ref @base, ref ip) >= mflimitPlusOne)
+            if (ByteOffset(ref @base, ref ip) + (nint)baseIndex >= mflimitPlusOne)
             {
                 break;
             }
@@ -307,7 +366,7 @@ internal static unsafe class LZ4Fast
             // First, the position after the previous occurrence of ip-1, if it matches 8+ bytes.
             {
                 uint h = HashPosition<TTable>(ref ip);
-                uint curIndex = (uint)ByteOffset(ref @base, ref ip);
+                uint curIndex = (uint)(ByteOffset(ref @base, ref ip) + (nint)baseIndex);
                 uint hPrev = HashPosition<TTable>(ref Subtract(ref ip, 1));
                 uint prevIndex = GetIndexOnHash<TTable>(hPrev, hashTable);
                 uint matchIndex;
@@ -315,7 +374,7 @@ internal static unsafe class LZ4Fast
                 {
                     uint ctxIndex = prevIndex + 1;   // usedTable == 0 (noDictIssue)
                     if ((byU16 || (ctxIndex + LZ4_DISTANCE_MAX >= curIndex))
-                        && Match8(ref Add(ref @base, ctxIndex), ref ip))
+                        && Match8(ref Add(ref @base, (nint)ctxIndex - (nint)baseIndex), ref ip))
                     {
                         matchIndex = ctxIndex;
                     }
@@ -324,15 +383,17 @@ internal static unsafe class LZ4Fast
                         matchIndex = GetIndexOnHash<TTable>(h, hashTable);
                     }
                 }
-                match = ref Add(ref @base, matchIndex);
                 PutIndexOnHash<TTable>(curIndex, h, hashTable);
-                if ((byU16 || (matchIndex + LZ4_DISTANCE_MAX >= curIndex))
-                    && (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip)))
+                if (byU16 || (matchIndex + LZ4_DISTANCE_MAX >= curIndex))
                 {
-                    token = ref op;
-                    op = ref Add(ref op, 1);
-                    token = 0;
-                    goto _next_match;
+                    match = ref Add(ref @base, (nint)matchIndex - (nint)baseIndex);
+                    if (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip))
+                    {
+                        token = ref op;
+                        op = ref Add(ref op, 1);
+                        token = 0;
+                        goto _next_match;
+                    }
                 }
             }
 

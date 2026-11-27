@@ -1,5 +1,5 @@
 @echo off
-rem Builds lz4native.dll (x64, /O2 /GL, AVX2) from the lz4 git submodule sources (lz4.c + lz4hc.c).
+rem Builds lz4native.dll (x64, /O2 /GL, AVX2) from the lz4 git submodule sources (lz4.c, lz4hc.c, lz4frame.c, xxhash.c).
 rem Used as the reference implementation by the validation tests and the benchmark.
 rem
 rem Instruction set : LZ4_ARCH selects the MSVC /arch option (AVX, AVX2, AVX512, AVX10.1 ...), default AVX2,
@@ -24,7 +24,7 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
 pushd "%OUT%"
 echo building lz4native.dll with /arch:%LZ4_ARCH%
 cl /nologo /O2 /GL /arch:%LZ4_ARCH% /DNDEBUG /DLZ4_DLL_EXPORT=1 /DLZ4_PUBLISH_STATIC_FUNCTIONS /W3 /LD ^
-   "%ROOT%\lz4\lib\lz4.c" "%ROOT%\lz4\lib\lz4hc.c" ^
+   "%ROOT%\lz4\lib\lz4.c" "%ROOT%\lz4\lib\lz4hc.c" "%ROOT%\lz4\lib\lz4frame.c" "%ROOT%\lz4\lib\xxhash.c" ^
    /Fe:lz4native.dll /link /LTCG
 set ERR=%ERRORLEVEL%
 popd

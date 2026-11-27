@@ -1,10 +1,10 @@
 # lz4managed
 
-A fully managed C# port of the [LZ4](https://github.com/lz4/lz4) block compression library, ported from the native
-reference implementation in the `lz4` git submodule (`lz4/lib/lz4.c`, `lz4/lib/lz4hc.c`, v1.11.2).
+A fully managed C# port of the [LZ4](https://github.com/lz4/lz4) compression library (block and frame formats), ported
+from the native reference implementation in the `lz4` git submodule (`lz4/lib/lz4.c`, `lz4hc.c`, `lz4frame.c`, v1.11.2).
 
 The port keeps the reference algorithms unchanged: **its compressed output is byte-identical to native lz4** for every
-level and parameter. Tests check this against the native library built from the same submodule.
+level and parameter, for blocks and frames. Tests check this against the native library built from the same submodule.
 
 ## API
 
@@ -26,6 +26,61 @@ All methods take `ReadOnlySpan<byte>` / `Span<byte>`. They return 0 (compression
 (decompression: -1 malformed, -2 output too small, -3 offset out of range), the same values native lz4 returns.
 `Decompress` is safe against malicious input: it never reads or writes outside the spans it was given.
 
+### Frame format
+
+The frame format is the format of `.lz4` files: a header, blocks, optional checksums and an end mark.
+Use it to exchange data with other LZ4 tools and libraries.
+
+```csharp
+byte[] frame = LZ4Frame.Compress(src);                       // LZ4F_compressFrame(), default options
+byte[] hc    = LZ4Frame.Compress(src, new LZ4FrameOptions
+{
+    CompressionLevel = 9,                                    // < 2 : fast (negative : acceleration), 2..12 : HC
+    BlockSize = LZ4FrameBlockSize.Max256KB,                  // 64 KB (default), 256 KB, 1 MB, 4 MB
+    IndependentBlocks = false,                               // linked blocks (default) : better ratio
+    ContentChecksum = true, BlockChecksum = false, ContentSize = true,
+});
+
+int written = LZ4Frame.Compress(src, dst, options);          // 0 if dst is too small ; LZ4Frame.MaxCompressedSize() bounds it
+byte[] data = LZ4Frame.Decompress(frame);                    // all frames (concatenated, skippable frames skipped)
+bool ok     = LZ4Frame.TryDecompress(frame, output, out int n);   // false if output is too small
+LZ4FrameInfo info = LZ4Frame.GetFrameInfo(frame);            // header : content size, block size, flags...
+```
+
+Frame decompression throws `InvalidDataException` on invalid input: truncated or corrupted frames, checksum mismatches,
+or a wrong content size. It checks everything the native `LZ4F_decompress()` checks.
+
+### Streams
+
+```csharp
+using (var file = File.Create("data.lz4"))
+using (var lz4 = new LZ4FrameEncoderStream(file, new LZ4FrameOptions { CompressionLevel = 9 }))
+{
+    input.CopyTo(lz4);                                       // frame completed on dispose
+}
+
+using (var lz4 = new LZ4FrameDecoderStream(File.OpenRead("data.lz4")))
+{
+    lz4.CopyTo(output);                                      // all frames of the file
+}
+```
+
+`LZ4FrameEncoderStream` writes the same frame as `LZ4Frame.Compress` (and native `LZ4F_compressFrame()`) would for the
+whole content, whatever the sizes of the writes:
+- **Memory:** about twice the block size. Blocks are compressed as they fill, with a sliding window as history.
+- **Holding back:** a full block is compressed once more data follows, or when the stream is closed. A frame of a
+  single block is compressed differently, so the stream can't commit earlier.
+- **`Flush()`:** flushes the underlying stream, but doesn't end the current block.
+- **Content size:** to store it in the header (`ContentSize = true`), declare it to the constructor. The stream
+  checks it.
+
+`LZ4FrameDecoderStream` decodes block by block, with the same checks as `LZ4Frame.Decompress`, and keeps 64 KB of history
+for linked blocks. Both streams support async I/O (`WriteAsync`, `ReadAsync`, `DisposeAsync`).
+
+Both streams reuse memory: their buffers come from `ArrayPool<byte>.Shared`, and the encoder's LZ4 state (pinned hash
+tables, 16 KB fast or 336 KB HC) comes from an internal pool. Everything goes back to its pool on dispose, so dispose
+streams to benefit. Pooled buffers aren't cleared when returned, as usual with `ArrayPool`.
+
 What is ported:
 
 | Native | Managed | Notes |
@@ -35,9 +90,21 @@ What is ported:
 | `LZ4_favorDecompressionSpeed` | `favorDecompressionSpeed:` | levels 10-12 |
 | `LZ4_decompress_safe` | `LZ4Codec.Decompress` | fast loop (wild copies, 64-byte copies) + safe loop, as the x64 build |
 | `LZ4_compressBound` | `LZ4Codec.CompressBound` | |
+| `LZ4F_compressFrame` | `LZ4Frame.Compress` | all preferences except `nbWorkers` (multi-threading) : block size, linked / independent blocks, checksums, content size, dictionary ID, levels, favorDecSpeed |
+| `LZ4F_compressFrameBound` | `LZ4Frame.MaxCompressedSize` | |
+| `LZ4F_decompress` | `LZ4Frame.Decompress` / `TryDecompress` | one-shot : all frames of the input into one buffer |
+| `LZ4F_getFrameInfo` | `LZ4Frame.GetFrameInfo` | |
+| frame streaming | `LZ4FrameEncoderStream` | output of `LZ4F_compressFrame()` on the whole content, any write sizes, any length |
+| `LZ4F_decompress` by segments | `LZ4FrameDecoderStream` | any length |
 
-Not ported (yet): frame format (`lz4frame.c`), streaming / dictionary compression (`_continue`, `loadDict`),
-`destSize` / fill-output modes, partial decompression.
+Not ported (yet):
+- the incremental `LZ4F_compressUpdate()` API, whose output depends on how the input is split, and its external
+  dictionary modes;
+- dictionaries (`loadDict`, `LZ4F_CDict`);
+- multi-threaded frame compression;
+- `destSize` / fill-output modes, and partial decompression.
+
+One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams aren't.
 
 ## Layout
 
@@ -48,6 +115,10 @@ Not ported (yet): frame format (`lz4frame.c`), streaming / dictionary compressio
 | `lz4managed/Internal/LZ4Fast.cs` | port of `LZ4_compress_generic_validated()` (byU16 / byU32 tables, JIT-specialized by generic value-type directives) |
 | `lz4managed/Internal/LZ4HC.cs` | port of `lz4hc.c` (single-shot) |
 | `lz4managed/Internal/LZ4Decoder.cs` | port of `LZ4_decompress_generic()` |
+| `lz4managed/Internal/LZ4FrameEncoder.cs` | port of `LZ4F_compressFrame()` (frame header, blocks, footer) ; block encoder shared with the encoder stream |
+| `lz4managed/LZ4FrameEncoderStream.cs`, `LZ4FrameDecoderStream.cs` | frame streams |
+| `lz4managed/Internal/LZ4FrameDecoder.cs` | frame decoder, with the checks of `LZ4F_decompress()` |
+| `lz4managed/Internal/XxHash32.cs` | XXH32 (`xxhash.c`), for the frame checksums |
 | `native/build-native.cmd` | builds `native/bin/lz4native.dll` (MSVC x64, `/O2 /GL /arch:AVX2`; override with `LZ4_ARCH`, e.g. `AVX512`) from the submodule |
 | `shared/` | P/Invoke bindings to the native library, test data generators |
 | `lz4managed.Tests/` | validation of the managed port against the native implementation (xunit) |
@@ -62,32 +133,68 @@ projects build automatically on first build).
 git submodule update --init
 dotnet test  lz4managed.Tests -c Release
 dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *                 # all BenchmarkDotNet benchmarks
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *CompressHC*      # one class : CompressFast, CompressHC, Decompress
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *CompressHC*      # one class (see below)
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *Stream*          # stream benchmarks only
 dotnet run   --project lz4managed.Benchmarks -c Release -- --filter * --job short     # quicker, less precise
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter * --inProcess --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~5 min run used for benchmark-results.md
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* --inProcess --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~5 min block run used for benchmark-results.md
 ```
 
-The benchmarks use [BenchmarkDotNet](https://benchmarkdotnet.org). Each class (`CompressFast`, `CompressHC`, `Decompress`)
-runs over 7 data sets, with native as the baseline. The `Ratio` column is managed time relative to native, and `MB/s`
-is throughput on uncompressed data. The benchmarks don't validate output; the test project does that.
-Reports are written to `BenchmarkDotNet.Artifacts/results/` (GitHub markdown included).
+The benchmarks use [BenchmarkDotNet](https://benchmarkdotnet.org), with native as the baseline. The `Ratio` column is
+managed time relative to native, and `MB/s` is throughput on uncompressed data. The benchmarks don't validate output;
+the test project does that. Reports are written to `BenchmarkDotNet.Artifacts/results/` (GitHub markdown included).
+
+| Class | Managed | Native baseline | Inputs |
+|---|---|---|---|
+| `CompressFast` | `LZ4Codec.Compress` | `LZ4_compress_fast` | 7 data sets × acceleration 1, 8 |
+| `CompressHC` | `LZ4Codec.CompressHC` | `LZ4_compress_HC` (reused state) | 7 data sets × levels 2, 9, 12 |
+| `Decompress` | `LZ4Codec.Decompress` | `LZ4_decompress_safe` | 7 data sets |
+| `StreamCompress` | `LZ4FrameEncoderStream`, 64 KB writes | `LZ4F_compressBegin` / `LZ4F_compressUpdate` (64 KB chunks) / `LZ4F_compressEnd` | 5 whole data sets × levels 0, 9 |
+| `StreamDecompress` | `LZ4FrameDecoderStream`, 64 KB reads | `LZ4F_decompress` into a 64 KB buffer per call | 5 whole data sets × frames of levels 0, 9 |
+
+In the stream benchmarks, the native compression and decompression contexts are created once and reused. Each managed
+stream is created per frame, as in typical use. Its buffers and LZ4 state come from pools, so a warm stream allocates
+only a few hundred bytes per frame. Native
+streaming output differs slightly from the managed stream's one-shot frames, so both sides do the same work, not the
+exact same bytes.
 
 ### Validation tests
 
 Each test compares managed and native results:
 
 - **Fast compression**: 8 data sets (random, synthetic compressible / low compressible / repetitive / text, zeros,
-  the lz4 sources, `System.Private.CoreLib.dll`) Ã— 32 sizes around the internal limits (0..13 bytes, 64 KB + 11 table switch,
-  up to the whole 15 MB CoreLib) Ã— accelerations 1..65537 and out of range values: output must be byte-identical.
-- **Limited output**: destination buffers smaller than the bound (0, 1, compressed size Â± 1, ...): same return value,
+  the lz4 sources, `System.Private.CoreLib.dll`) × 32 sizes around the internal limits (0..13 bytes, 64 KB + 11 table switch,
+  up to the whole 15 MB CoreLib) × accelerations 1..65537 and out of range values: output must be byte-identical.
+- **Limited output**: destination buffers smaller than the bound (0, 1, compressed size ± 1, ...): same return value,
   same output, nothing written beyond the destination (guard bytes).
 - **HC compression**: levels -1..13 on all data sets, favor-decompression-speed at 10-12, limited output.
 - **Decompression**: valid blocks with any destination capacity; corrupted blocks (bit flips, overwrites, truncation,
   trailing garbage); 20,000 random garbage inputs; hand-crafted edge cases (offset 0, offset beyond start,
   unterminated lengths...). Return codes and decoded bytes must match native, with no write beyond the destination.
 - **Randomized differential test**: 3,000 random (data, size, level / acceleration, capacity) combinations.
+- **Frame compression**: 18 option profiles cover:
+  - every block size, linked and independent blocks;
+  - content and block checksums, content size, dictionary ID;
+  - fast, accelerated, HC and optimal levels, and favor-decompression-speed.
 
-All 62 tests pass.
+  Each profile runs over 7 data sets and 19 sizes around the block boundaries, up to 4 MB + 3000 bytes, plus the whole
+  15 MB CoreLib. Frames must be byte-identical, with the same bound (`LZ4F_compressFrameBound`). Destinations too small
+  for the frame must give the same result as native.
+- **Frame decompression**:
+  - concatenated, empty and skippable frames;
+  - 3,200 corrupted frames (bit flips, header bytes, truncation, trailing garbage);
+  - hand-crafted blocks (empty, uncompressed, oversized, invalid offsets, missing end mark);
+  - 3,000 random garbage inputs.
+
+  Success or failure must match native, and so must the decoded data.
+- **Encoder stream**: for every frame option profile, data written in one call, in random sizes, in 64 KB writes or
+  byte by byte. The frame must be byte-identical to native `LZ4F_compressFrame()` of the whole content. Longer inputs
+  (the whole 15 MB CoreLib, 10 MB of synthetic data) slide the window over many blocks, at fast, accelerated and HC
+  levels. Also covered: async writes, declared content size checks, `leaveOpen`.
+- **Decoder stream**: native frames of every profile read in random sizes, concatenated, skippable and empty frames
+  (async), and 640 corrupted frames, which must fail exactly when native fails.
+- **XXH32**: the incremental state against one-shot hashing, over random splits.
+
+All 124 tests pass.
 
 ## Benchmark results
 
@@ -96,12 +203,20 @@ Full tables: [benchmark-results.md](benchmark-results.md). These come from a sho
 
 | Operation | Managed time vs native (lower is better) | Typical throughput (MB/s) |
 |---|---|---|
-| compress fast, acceleration 1 | âˆ’2% to +2% | 660â€“1,170 (22,900 on random data) |
-| compress fast, acceleration 8 | âˆ’1% to +3% | 800â€“1,860 |
-| compress HC 2 | âˆ’1% to +7% | 250â€“390 |
-| compress HC 9 | âˆ’11% to +10% | 42â€“142 |
-| compress HC 12 | âˆ’15% to âˆ’1% (always faster) | 20â€“73 |
-| decompress | âˆ’7% to +5% | 4,280â€“6,890 (28,200 on random data) |
+| compress fast, acceleration 1 | −2% to +2% | 660–1,170 (22,900 on random data) |
+| compress fast, acceleration 8 | −1% to +3% | 800–1,860 |
+| compress HC 2 | −1% to +7% | 250–390 |
+| compress HC 9 | −11% to +10% | 42–142 |
+| compress HC 12 | −15% to −1% (always faster) | 20–73 |
+| decompress | −7% to +5% | 4,280–6,890 (28,200 on random data) |
+| stream compress, level 0 | 0% to +5% (+11% on random data) | 560–930 (4,040 on random data) |
+| stream compress, level 9 | −19% to 0% | 40–158 |
+| stream decompress | −5% to +8% (+39 to +51% on random data) | 4,200–5,660 (19,200–20,400 on random data) |
+
+Stream rows compare the managed streams (64 KB writes and reads) with the native streaming API (`LZ4F_compressUpdate`,
+`LZ4F_decompress`). The decoder stream is slowest on incompressible data. Such frames are stored as uncompressed blocks, so decoding is
+pure copying, at about 29 GB/s for native. Native copies each block once, straight to the output. A stream needs two
+copies: from the input stream into its buffer, then into the caller's buffer.
 
 These results are for the `ref byte` implementation (managed references, no pinning), against native built with
 `/arch:AVX2`. That is the same instruction set level the JIT uses on this CPU (x86-64-v3; no AVX-512 on Alder Lake).

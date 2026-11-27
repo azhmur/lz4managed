@@ -156,3 +156,82 @@ Memory: 127.75 GB Total, 112.91 GB Available
 |         |                      |            |             |           |          |         |         |           |             |
 | Native  | text-8MB             | 1,501.9 μs |    55.75 μs |   3.06 μs | baseline |         |  5585.3 |         - |          NA |
 | Managed | text-8MB             | 1,511.3 μs |    57.35 μs |   3.14 μs |      +1% |    0.3% |  5550.7 |         - |          NA |
+
+## Streams
+
+Same short run configuration (40 cases in 1 minute 50 seconds). Data processed in 64 KB chunks:
+- `StreamCompress` : `LZ4FrameEncoderStream` (64 KB writes) vs native `LZ4F_compressBegin` / `LZ4F_compressUpdate` (64 KB chunks) / `LZ4F_compressEnd`.
+- `StreamDecompress` : `LZ4FrameDecoderStream` (64 KB reads) vs native `LZ4F_decompress` into a 64 KB buffer per call. Both decode the same native frames (default options, level 0 or 9).
+
+The native contexts are created once and reused; each managed stream is created per frame, with its buffers and LZ4 state from pools (`Allocated` : the stream objects only).
+The native streaming output differs slightly from the managed stream's one-shot frames : same work, not the exact same bytes.
+
+## StreamCompress
+
+| Method  | Level | DataSet          | Mean         | Error        | StdDev      | Ratio    | RatioSD | MB/s   | Allocated | Alloc Ratio |
+|-------- |------ |----------------- |-------------:|-------------:|------------:|---------:|--------:|-------:|----------:|------------:|
+| Native  | 0     | compressible-8MB |   8,598.4 μs |  2,052.59 μs |   112.51 μs | baseline |         |  975.6 |         - |          NA |
+| Managed | 0     | compressible-8MB |   8,988.9 μs |  1,632.10 μs |    89.46 μs |      +5% |    1.4% |  933.2 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 0     | corelib          |  25,449.5 μs |  1,064.31 μs |    58.34 μs | baseline |         |  716.4 |         - |          NA |
+| Managed | 0     | corelib          |  26,320.2 μs |  2,573.83 μs |   141.08 μs |      +3% |    0.5% |  692.7 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 0     | lz4-sources      |   1,503.5 μs |     16.13 μs |     0.88 μs | baseline |         |  593.2 |         - |          NA |
+| Managed | 0     | lz4-sources      |   1,502.9 μs |    185.87 μs |    10.19 μs |      -0% |    0.6% |  593.5 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 0     | random-4MB       |     936.7 μs |    182.46 μs |    10.00 μs | baseline |         | 4477.6 |         - |          NA |
+| Managed | 0     | random-4MB       |   1,037.7 μs |    138.04 μs |     7.57 μs |     +11% |    1.1% | 4042.0 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 0     | text-8MB         |  14,954.0 μs |    588.05 μs |    32.23 μs | baseline |         |  561.0 |         - |          NA |
+| Managed | 0     | text-8MB         |  15,066.3 μs |  1,614.37 μs |    88.49 μs |      +1% |    0.5% |  556.8 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 9     | compressible-8MB |  59,065.5 μs |  9,777.63 μs |   535.95 μs | baseline |         |  142.0 |         - |          NA |
+| Managed | 9     | compressible-8MB |  52,990.1 μs |  5,928.46 μs |   324.96 μs |     -10% |    0.9% |  158.3 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 9     | corelib          | 382,990.2 μs | 18,450.80 μs | 1,011.35 μs | baseline |         |   47.6 |         - |          NA |
+| Managed | 9     | corelib          | 356,035.9 μs | 11,971.56 μs |   656.20 μs |      -7% |    0.3% |   51.2 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 9     | lz4-sources      |  22,391.8 μs |  2,722.35 μs |   149.22 μs | baseline |         |   39.8 |         - |          NA |
+| Managed | 9     | lz4-sources      |  22,439.5 μs | 10,385.54 μs |   569.27 μs |      +0% |    2.3% |   39.7 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 9     | random-4MB       |  73,831.9 μs |  5,568.55 μs |   305.23 μs | baseline |         |   56.8 |         - |          NA |
+| Managed | 9     | random-4MB       |  59,630.6 μs |  1,874.09 μs |   102.73 μs |     -19% |    0.4% |   70.3 |     360 B |          NA |
+|         |       |                  |              |              |             |          |         |        |           |             |
+| Native  | 9     | text-8MB         | 151,953.9 μs |  9,914.91 μs |   543.47 μs | baseline |         |   55.2 |         - |          NA |
+| Managed | 9     | text-8MB         | 139,474.8 μs | 15,003.38 μs |   822.39 μs |      -8% |    0.6% |   60.1 |     360 B |          NA |
+
+## StreamDecompress
+
+After reading uncompressed blocks directly into the output buffer, and moving the history only when the buffer is full (rerun alone, same configuration).
+
+| Method  | Level | DataSet          | Mean       | Error       | StdDev   | Ratio    | RatioSD | MB/s    | Allocated | Alloc Ratio |
+|-------- |------ |----------------- |-----------:|------------:|---------:|---------:|--------:|--------:|----------:|------------:|
+| Native  | 0     | compressible-8MB | 1,513.0 μs |    50.26 μs |  2.76 μs | baseline |         |  5544.4 |         - |          NA |
+| Managed | 0     | compressible-8MB | 1,481.9 μs |   401.86 μs | 22.03 μs |      -2% |    1.3% |  5660.8 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 0     | corelib          | 4,027.6 μs |   305.54 μs | 16.75 μs | baseline |         |  4527.0 |         - |          NA |
+| Managed | 0     | corelib          | 4,090.5 μs | 1,409.75 μs | 77.27 μs |      +2% |    1.7% |  4457.4 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 0     | lz4-sources      |   204.5 μs |     5.23 μs |  0.29 μs | baseline |         |  4361.1 |         - |          NA |
+| Managed | 0     | lz4-sources      |   194.1 μs |    12.78 μs |  0.70 μs |      -5% |    0.3% |  4594.7 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 0     | random-4MB       |   145.0 μs |     2.47 μs |  0.14 μs | baseline |         | 28932.7 |         - |          NA |
+| Managed | 0     | random-4MB       |   218.8 μs |    63.61 μs |  3.49 μs |     +51% |    1.4% | 19173.1 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 0     | text-8MB         | 1,655.7 μs |   229.70 μs | 12.59 μs | baseline |         |  5066.5 |         - |          NA |
+| Managed | 0     | text-8MB         | 1,769.7 μs |   199.05 μs | 10.91 μs |      +7% |    0.8% |  4740.2 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 9     | compressible-8MB | 1,554.3 μs |   138.52 μs |  7.59 μs | baseline |         |  5397.1 |         - |          NA |
+| Managed | 9     | compressible-8MB | 1,482.1 μs |   182.75 μs | 10.02 μs |      -5% |    0.7% |  5660.1 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 9     | corelib          | 4,162.3 μs | 1,119.38 μs | 61.36 μs | baseline |         |  4380.6 |         - |          NA |
+| Managed | 9     | corelib          | 4,212.3 μs |   241.12 μs | 13.22 μs |      +1% |    1.3% |  4328.5 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 9     | lz4-sources      |   196.3 μs |    32.70 μs |  1.79 μs | baseline |         |  4543.6 |         - |          NA |
+| Managed | 9     | lz4-sources      |   190.3 μs |     9.18 μs |  0.50 μs |      -3% |    0.8% |  4687.7 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 9     | random-4MB       |   148.2 μs |    14.29 μs |  0.78 μs | baseline |         | 28300.0 |         - |          NA |
+| Managed | 9     | random-4MB       |   206.0 μs |    22.55 μs |  1.24 μs |     +39% |    0.7% | 20356.0 |     272 B |          NA |
+|         |       |                  |            |             |          |          |         |         |           |             |
+| Native  | 9     | text-8MB         | 1,855.9 μs |    91.48 μs |  5.01 μs | baseline |         |  4519.9 |         - |          NA |
+| Managed | 9     | text-8MB         | 1,997.1 μs |   121.18 μs |  6.64 μs |      +8% |    0.4% |  4200.3 |     272 B |          NA |

@@ -45,13 +45,18 @@ internal sealed class ThroughputColumn : IColumn
             return "-";
         }
 
-        var parameters = benchmarkCase.Parameters.Items.ToDictionary(p => p.Name, p => (object?)p.Value);
-        if (parameters.GetValueOrDefault(nameof(CodecBenchmarkBase.DataSet)) is not string dataSet)
+        // an instance with the parameters of the case reports its processed size
+        Type type = benchmarkCase.Descriptor.Type;
+        if (Activator.CreateInstance(type) is not IThroughputBenchmark instance)
         {
             return "-";
         }
 
-        long bytes = CodecBenchmarkBase.ProcessedBytes(benchmarkCase.Descriptor.Type, dataSet, parameters);
-        return (bytes / meanNs.Value * 1e3).ToString("F1");   // bytes/ns * 1e9 / 1e6
+        foreach (var parameter in benchmarkCase.Parameters.Items)
+        {
+            type.GetProperty(parameter.Name)?.SetValue(instance, parameter.Value);
+        }
+
+        return (instance.ProcessedBytes / meanNs.Value * 1e3).ToString("F1");   // bytes/ns * 1e9 / 1e6
     }
 }

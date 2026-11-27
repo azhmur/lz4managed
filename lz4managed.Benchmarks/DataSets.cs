@@ -8,6 +8,9 @@ public sealed class DataSet(string name, Func<byte[]> load, int blockSize = 0)
     private readonly Lazy<byte[]> _data = new(load);
 
     public string Name { get; } = name;
+
+    /// <summary>Cut into blocks smaller than the data (known without loading the data).</summary>
+    public bool IsSplit => blockSize > 0;
     public byte[] Data => _data.Value;
     public int BlockSize => blockSize > 0 ? Math.Min(blockSize, Data.Length) : Data.Length;
 
@@ -50,6 +53,9 @@ public static class DataSets
     ];
 
     public static IEnumerable<string> Names => All.Select(d => d.Name);
+
+    /// <summary>Data sets processed as a whole (not cut into blocks) : inputs of the stream benchmarks.</summary>
+    public static IEnumerable<string> WholeNames => All.Where(d => !d.IsSplit).Select(d => d.Name);
 
     public static DataSet Get(string name) =>
         All.FirstOrDefault(d => d.Name == name) ?? throw new ArgumentException($"unknown data set {name}");

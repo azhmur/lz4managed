@@ -117,4 +117,291 @@ internal static unsafe partial class LZ4Native
             return LZ4_decompress_safe(s, d, src.Length, dst.Length);
         }
     }
+
+    // ---------------------------------------------------------------- frame format (lz4frame.h)
+
+    /// <summary>LZ4F_frameInfo_t (enums are ints)</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LZ4F_frameInfo_t
+    {
+        public int blockSizeID;
+        public int blockMode;
+        public int contentChecksumFlag;
+        public int frameType;
+        public ulong contentSize;
+        public uint dictID;
+        public int blockChecksumFlag;
+    }
+
+    /// <summary>LZ4F_preferences_t</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LZ4F_preferences_t
+    {
+        public LZ4F_frameInfo_t frameInfo;
+        public int compressionLevel;
+        public uint autoFlush;
+        public uint favorDecSpeed;
+        public uint nbWorkers;
+        public uint reserved1;
+        public uint reserved0;
+    }
+
+    private const uint LZ4F_VERSION = 100;
+
+    [LibraryImport(Lib)]
+    public static partial uint LZ4F_isError(nuint code);
+
+    [LibraryImport(Lib)]
+    public static partial byte* LZ4F_getErrorName(nuint code);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_compressFrameBound(nuint srcSize, LZ4F_preferences_t* preferences);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_compressFrame(byte* dst, nuint dstCapacity, byte* src, nuint srcSize, LZ4F_preferences_t* preferences);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_createDecompressionContext(void** dctx, uint version);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_freeDecompressionContext(void* dctx);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_decompress(void* dctx, byte* dst, nuint* dstSize, byte* src, nuint* srcSize, void* options);
+
+    /// <summary>LZ4F_preferences_t equivalent of managed options (content size : any non-zero value is auto-corrected to the input size).</summary>
+    public static LZ4F_preferences_t ToPreferences(LZ4Managed.LZ4FrameOptions options)
+    {
+        LZ4F_preferences_t prefs = default;
+        prefs.frameInfo.blockSizeID = (int)options.BlockSize;
+        prefs.frameInfo.blockMode = options.IndependentBlocks ? 1 : 0;
+        prefs.frameInfo.contentChecksumFlag = options.ContentChecksum ? 1 : 0;
+        prefs.frameInfo.blockChecksumFlag = options.BlockChecksum ? 1 : 0;
+        prefs.frameInfo.contentSize = options.ContentSize ? 1UL : 0UL;
+        prefs.frameInfo.dictID = options.DictionaryId;
+        prefs.compressionLevel = options.CompressionLevel;
+        prefs.favorDecSpeed = options.FavorDecompressionSpeed ? 1u : 0u;
+        return prefs;
+    }
+
+    public static long CompressFrameBound(int srcSize, LZ4Managed.LZ4FrameOptions options)
+    {
+        LZ4F_preferences_t prefs = ToPreferences(options);
+        return (long)LZ4F_compressFrameBound((nuint)srcSize, &prefs);
+    }
+
+    /// <summary>LZ4F_compressFrame() : frame size, or -1 on error (dstCapacity_tooSmall...).</summary>
+    public static int CompressFrame(ReadOnlySpan<byte> src, Span<byte> dst, LZ4Managed.LZ4FrameOptions options)
+    {
+        LZ4F_preferences_t prefs = ToPreferences(options);
+        fixed (byte* s = src)
+        fixed (byte* d = dst)
+        {
+            nuint r = LZ4F_compressFrame(d, (nuint)dst.Length, s, (nuint)src.Length, &prefs);
+            return LZ4F_isError(r) != 0 ? -1 : (int)r;
+        }
+    }
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_createCompressionContext(void** cctx, uint version);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_freeCompressionContext(void* cctx);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_compressBound(nuint srcSize, LZ4F_preferences_t* preferences);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_compressBegin(void* cctx, byte* dst, nuint dstCapacity, LZ4F_preferences_t* preferences);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_compressUpdate(void* cctx, byte* dst, nuint dstCapacity, byte* src, nuint srcSize, void* options);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_compressEnd(void* cctx, byte* dst, nuint dstCapacity, void* options);
+
+    /// <summary>
+    /// Native streaming frame compression (LZ4F_compressBegin(), LZ4F_compressUpdate() per chunk, LZ4F_compressEnd()),
+    /// on a compression context created once and reused for each frame.
+    /// </summary>
+    public sealed class FrameEncoder : IDisposable
+    {
+        private readonly void* _cctx;
+        private LZ4F_preferences_t _prefs;
+
+        public FrameEncoder(LZ4Managed.LZ4FrameOptions options)
+        {
+            void* cctx;
+            if (LZ4F_isError(LZ4F_createCompressionContext(&cctx, LZ4F_VERSION)) != 0)
+            {
+                throw new InvalidOperationException("LZ4F_createCompressionContext failed");
+            }
+
+            _cctx = cctx;
+            _prefs = ToPreferences(options);
+        }
+
+        /// <summary>Capacity sufficient for a frame of <paramref name="srcSize"/> bytes compressed in chunks of <paramref name="chunkSize"/>.</summary>
+        public long Bound(long srcSize, int chunkSize)
+        {
+            fixed (LZ4F_preferences_t* prefs = &_prefs)
+            {
+                long chunks = (srcSize + chunkSize - 1) / chunkSize;
+                return HeaderSizeMax + (chunks * (long)LZ4F_compressBound((nuint)chunkSize, prefs)) + (long)LZ4F_compressBound(0, prefs);
+            }
+        }
+
+        private const int HeaderSizeMax = 19;
+
+        /// <summary>Compresses <paramref name="src"/>, given in chunks of <paramref name="chunkSize"/> bytes : returns the frame size.</summary>
+        public long Compress(ReadOnlySpan<byte> src, int chunkSize, Span<byte> dst)
+        {
+            fixed (LZ4F_preferences_t* prefs = &_prefs)
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                nuint pos = Check(LZ4F_compressBegin(_cctx, d, (nuint)dst.Length, prefs));
+                for (int ip = 0; ip < src.Length; ip += chunkSize)
+                {
+                    int n = Math.Min(chunkSize, src.Length - ip);
+                    pos += Check(LZ4F_compressUpdate(_cctx, d + pos, (nuint)dst.Length - pos, s + ip, (nuint)n, null));
+                }
+
+                pos += Check(LZ4F_compressEnd(_cctx, d + pos, (nuint)dst.Length - pos, null));
+                return (long)pos;
+            }
+        }
+
+        public void Dispose() => LZ4F_freeCompressionContext(_cctx);
+    }
+
+    /// <summary>Native streaming frame decompression (LZ4F_decompress()), on a context created once and reused.</summary>
+    public sealed class FrameDecoder : IDisposable
+    {
+        private readonly void* _dctx;
+
+        public FrameDecoder()
+        {
+            void* dctx;
+            if (LZ4F_isError(LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION)) != 0)
+            {
+                throw new InvalidOperationException("LZ4F_createDecompressionContext failed");
+            }
+
+            _dctx = dctx;
+        }
+
+        /// <summary>
+        /// Decodes all frames of <paramref name="src"/>, output into <paramref name="chunk"/>, refilled at each invocation
+        /// (as reading a stream into a buffer) : returns the decompressed size.
+        /// </summary>
+        public long Decompress(ReadOnlySpan<byte> src, Span<byte> chunk)
+        {
+            fixed (byte* s = src)
+            fixed (byte* d = chunk)
+            {
+                long total = 0;
+                int srcPos = 0;
+                while (true)
+                {
+                    nuint dstSize = (nuint)chunk.Length;
+                    nuint srcSize = (nuint)(src.Length - srcPos);
+                    nuint hint = Check(LZ4F_decompress(_dctx, d, &dstSize, s + srcPos, &srcSize, null));
+                    srcPos += (int)srcSize;
+                    total += (long)dstSize;
+                    // decoded data can remain within the context once all input is consumed : until the frame is completed
+                    if (hint == 0 && srcPos == src.Length)
+                    {
+                        return total;
+                    }
+
+                    if (srcSize == 0 && dstSize == 0)
+                    {
+                        throw new InvalidOperationException("LZ4F_decompress : no progress (truncated input)");
+                    }
+                }
+            }
+        }
+
+        public void Dispose() => LZ4F_freeDecompressionContext(_dctx);
+    }
+
+    private static nuint Check(nuint result)
+    {
+        if (LZ4F_isError(result) != 0)
+        {
+            throw new InvalidOperationException(Marshal.PtrToStringAnsi((nint)LZ4F_getErrorName(result)));
+        }
+
+        return result;
+    }
+
+    /// <summary>LZ4F_compressFrame() into a new array of the exact frame size.</summary>
+    public static byte[] CompressFrameToArray(ReadOnlySpan<byte> src, LZ4Managed.LZ4FrameOptions options)
+    {
+        var buffer = new byte[CompressFrameBound(src.Length, options)];
+        int size = CompressFrame(src, buffer, options);
+        if (size < 0)
+        {
+            throw new InvalidOperationException("LZ4F_compressFrame failed");
+        }
+
+        return buffer[..size];
+    }
+
+    /// <summary>
+    /// Decodes all frames of src with LZ4F_decompress() (a new frame starts after each completed one).
+    /// Returns the decoded size, or -1 with the error name : error code, or input ending within a frame, or dst too small.
+    /// </summary>
+    public static int DecompressFrames(ReadOnlySpan<byte> src, Span<byte> dst, out string? error)
+    {
+        void* dctx;
+        error = null;
+        if (LZ4F_isError(LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION)) != 0)
+        {
+            throw new InvalidOperationException("LZ4F_createDecompressionContext failed");
+        }
+
+        try
+        {
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                int srcPos = 0;
+                int dstPos = 0;
+                nuint hint = 0;
+                while (srcPos < src.Length)
+                {
+                    nuint dstSize = (nuint)(dst.Length - dstPos);
+                    nuint srcSize = (nuint)(src.Length - srcPos);
+                    hint = LZ4F_decompress(dctx, d + dstPos, &dstSize, s + srcPos, &srcSize, null);
+                    if (LZ4F_isError(hint) != 0)
+                    {
+                        error = Marshal.PtrToStringAnsi((nint)LZ4F_getErrorName(hint));
+                        return -1;
+                    }
+
+                    srcPos += (int)srcSize;
+                    dstPos += (int)dstSize;
+                    if (srcSize == 0 && dstSize == 0 && hint != 0)
+                    {
+                        error = "no progress (destination too small)";
+                        return -1;
+                    }
+                }
+
+                if (hint != 0)
+                {
+                    error = "input ends within a frame";
+                    return -1;
+                }
+
+                return dstPos;
+            }
+        }
+        finally
+        {
+            LZ4F_freeDecompressionContext(dctx);
+        }
+    }
 }
