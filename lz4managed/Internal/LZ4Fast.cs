@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using static LZ4Managed.Internal.Mem;
+using static System.Runtime.CompilerServices.Unsafe;
 
 namespace LZ4Managed.Internal;
 
@@ -21,61 +22,103 @@ internal static unsafe class LZ4Fast
 
     // compile-time directives : generic value-type parameters are specialized by the JIT,
     // so that branches on them are removed, like the C version relies on inlining for.
-    internal interface ITableType { }
-    internal struct ByU16 : ITableType { }
-    internal struct ByU32 : ITableType { }
+    internal interface ITableType
+    {
+    }
+    internal struct ByU16 : ITableType
+    {
+    }
+    internal struct ByU32 : ITableType
+    {
+    }
 
-    internal interface IOutputDirective { }
-    internal struct NotLimited : IOutputDirective { }
-    internal struct LimitedOutput : IOutputDirective { }
+    internal interface IOutputDirective
+    {
+    }
+    internal struct NotLimited : IOutputDirective
+    {
+    }
+    internal struct LimitedOutput : IOutputDirective
+    {
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint HashPosition<TTable>(byte* p) where TTable : struct, ITableType
+    private static uint HashPosition<TTable>(ref byte p) where TTable : struct, ITableType
     {
         if (typeof(TTable) == typeof(ByU16))
         {
             // LZ4_hash4, hashLog = LZ4_HASHLOG+1
-            return (Read32(p) * 2654435761U) >> ((MINMATCH * 8) - (LZ4_HASHLOG + 1));
+            return (Read32(ref p) * 2654435761U) >> ((MINMATCH * 8) - (LZ4_HASHLOG + 1));
         }
         // LZ4_hash5 (64-bit, little endian)
         const ulong prime5bytes = 889523592379UL;
-        return (uint)(((Read64(p) << 24) * prime5bytes) >> (64 - LZ4_HASHLOG));
+        return (uint)(((Read64(ref p) << 24) * prime5bytes) >> (64 - LZ4_HASHLOG));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint GetIndexOnHash<TTable>(uint h, void* table) where TTable : struct, ITableType
     {
-        if (typeof(TTable) == typeof(ByU16)) return ((ushort*)table)[h];
+        if (typeof(TTable) == typeof(ByU16))
+        {
+            return ((ushort*)table)[h];
+        }
+
         return ((uint*)table)[h];
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void PutIndexOnHash<TTable>(uint idx, uint h, void* table) where TTable : struct, ITableType
     {
-        if (typeof(TTable) == typeof(ByU16)) ((ushort*)table)[h] = (ushort)idx;
-        else ((uint*)table)[h] = idx;
+        if (typeof(TTable) == typeof(ByU16))
+        {
+            ((ushort*)table)[h] = (ushort)idx;
+        }
+        else
+        {
+            ((uint*)table)[h] = idx;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Match8(byte* p, byte* q) => Read64(p) == Read64(q);
+    private static bool Match8(ref byte p, ref byte q) => Read64(ref p) == Read64(ref q);
 
     public static int ClampAcceleration(int acceleration)
     {
-        if (acceleration < 1) return ACCELERATION_DEFAULT;
-        if (acceleration > ACCELERATION_MAX) return ACCELERATION_MAX;
+        if (acceleration < 1)
+        {
+            return ACCELERATION_DEFAULT;
+        }
+
+        if (acceleration > ACCELERATION_MAX)
+        {
+            return ACCELERATION_MAX;
+        }
+
         return acceleration;
     }
 
     /// <summary>LZ4_compress_fast() equivalent. dst must be valid for dstCapacity bytes.</summary>
     [SkipLocalsInit]
-    public static int Compress(byte* src, byte* dst, int srcSize, int dstCapacity, int acceleration)
+    public static int Compress(ref byte src, ref byte dst, int srcSize, int dstCapacity, int acceleration)
     {
         acceleration = ClampAcceleration(acceleration);
         bool notLimited = dstCapacity >= LZ4Codec.CompressBound(srcSize);
 
-        if ((uint)srcSize > (uint)LZ4Codec.MaxInputSize) return 0;
-        if (!notLimited && dstCapacity <= 0) return 0;
-        if (srcSize == 0) { dst[0] = 0; return 1; }
+        if ((uint)srcSize > (uint)LZ4Codec.MaxInputSize)
+        {
+            return 0;
+        }
+
+        if (!notLimited && dstCapacity <= 0)
+        {
+            return 0;
+        }
+
+        if (srcSize == 0)
+        {
+            dst = 0;
+            return 1;
+        }
 
         // fresh state : the hash table is zeroed (LZ4_initStream)
         ulong* table = stackalloc ulong[LZ4_HASHTABLESIZE / sizeof(ulong)];
@@ -84,19 +127,19 @@ internal static unsafe class LZ4Fast
         if (srcSize < LZ4_64Klimit)
         {
             return notLimited
-                ? CompressGeneric<ByU16, NotLimited>(table, src, dst, srcSize, 0, acceleration)
-                : CompressGeneric<ByU16, LimitedOutput>(table, src, dst, srcSize, dstCapacity, acceleration);
+                ? CompressGeneric<ByU16, NotLimited>(table, ref src, ref dst, srcSize, 0, acceleration)
+                : CompressGeneric<ByU16, LimitedOutput>(table, ref src, ref dst, srcSize, dstCapacity, acceleration);
         }
         return notLimited
-            ? CompressGeneric<ByU32, NotLimited>(table, src, dst, srcSize, 0, acceleration)
-            : CompressGeneric<ByU32, LimitedOutput>(table, src, dst, srcSize, dstCapacity, acceleration);
+            ? CompressGeneric<ByU32, NotLimited>(table, ref src, ref dst, srcSize, 0, acceleration)
+            : CompressGeneric<ByU32, LimitedOutput>(table, ref src, ref dst, srcSize, dstCapacity, acceleration);
     }
 
     /// <summary>
     /// LZ4_compress_generic_validated() : noDict, noDictIssue, currentOffset == 0 (base == source).
     /// Presumes inputSize > 0.
     /// </summary>
-    private static int CompressGeneric<TTable, TOut>(void* hashTable, byte* source, byte* dest,
+    private static int CompressGeneric<TTable, TOut>(void* hashTable, ref byte source, ref byte dest,
         int inputSize, int maxOutputSize, int acceleration)
         where TTable : struct, ITableType
         where TOut : struct, IOutputDirective
@@ -104,136 +147,174 @@ internal static unsafe class LZ4Fast
         bool limited = typeof(TOut) == typeof(LimitedOutput);
         bool byU16 = typeof(TTable) == typeof(ByU16);
 
-        byte* ip = source;
-        byte* @base = source;          // startIndex == currentOffset == 0
-        byte* lowLimit = source;
-        byte* anchor = source;
-        byte* iend = source + inputSize;
-        byte* mflimitPlusOne;
-        byte* matchlimit;
+        ref byte ip = ref source;
+        ref byte @base = ref source;          // startIndex == currentOffset == 0 : indexes are positions within source
+        ref byte lowLimit = ref source;
+        ref byte anchor = ref source;
+        ref byte iend = ref Add(ref source, inputSize);
+        ref byte matchlimit = ref source;     // set after the size check : would precede a small input
+        nint mflimitPlusOne = 0;              // position (index) of iend - MFLIMIT + 1
 
-        byte* op = dest;
-        byte* olimit = dest + maxOutputSize;
+        ref byte op = ref dest;
+        ref byte olimit = ref Add(ref dest, maxOutputSize);
 
         uint forwardH;
-        byte* match;
-        byte* token;
+        ref byte match = ref source;   // placeholders (parameter-derived refs : same ref-safe scope)
+        ref byte token = ref dest;
 
-        if (inputSize < LZ4_minLength) goto _last_literals;   // Input too small, no compression (all literals)
+        if (inputSize < LZ4_minLength)
+        {
+            goto _last_literals;   // Input too small, no compression (all literals)
+        }
 
-        mflimitPlusOne = iend - MFLIMIT + 1;
-        matchlimit = iend - LASTLITERALS;
+        mflimitPlusOne = inputSize - MFLIMIT + 1;
+        matchlimit = ref Subtract(ref iend, LASTLITERALS);
 
         // First Byte
-        PutIndexOnHash<TTable>(0, HashPosition<TTable>(ip), hashTable);
-        ip++; forwardH = HashPosition<TTable>(ip);
+        PutIndexOnHash<TTable>(0, HashPosition<TTable>(ref ip), hashTable);
+        ip = ref Add(ref ip, 1);
+        forwardH = HashPosition<TTable>(ref ip);
 
         // Main Loop
         for (; ; )
         {
             // Find a match
             {
-                byte* forwardIp = ip;
+                // forwardIp is tracked as a position : with a large acceleration, it can jump far beyond the input
+                nint forwardIp = Diff(ref ip, ref @base);
                 int step = 1;
                 int searchMatchNb = acceleration << LZ4_skipTrigger;
                 do
                 {
                     uint h = forwardH;
-                    uint curIndex = (uint)(forwardIp - @base);
+                    uint curIndex = (uint)forwardIp;
                     uint matchIndex = GetIndexOnHash<TTable>(h, hashTable);
-                    ip = forwardIp;
+                    ip = ref Add(ref @base, forwardIp);
                     forwardIp += step;
                     step = searchMatchNb++ >> LZ4_skipTrigger;
 
-                    if (forwardIp > mflimitPlusOne) goto _last_literals;
+                    if (forwardIp > mflimitPlusOne)
+                    {
+                        goto _last_literals;
+                    }
 
-                    match = @base + matchIndex;
-                    forwardH = HashPosition<TTable>(forwardIp);
+                    match = ref Add(ref @base, matchIndex);
+                    forwardH = HashPosition<TTable>(ref Add(ref @base, forwardIp));
                     PutIndexOnHash<TTable>(curIndex, h, hashTable);
 
-                    if (Read32(match) == Read32(ip))
+                    if (Read32(ref match) == Read32(ref ip))
                     {
                         // byU16 with LZ4_DISTANCE_MAX == 65535 : distance can't be exceeded
-                        if (!byU16 && (matchIndex + LZ4_DISTANCE_MAX < curIndex)) continue;   // too far
+                        if (!byU16 && (matchIndex + LZ4_DISTANCE_MAX < curIndex))
+                        {
+                            continue;   // too far
+                        }
+
                         break;   // match found
                     }
                 } while (true);
             }
 
             // Catch up
-            if ((match > lowLimit) && (ip[-1] == match[-1]))
+            if (Gt(ref match, ref lowLimit) && (Subtract(ref ip, 1) == Subtract(ref match, 1)))
             {
-                do { ip--; match--; } while (((ip > anchor) & (match > lowLimit)) && (ip[-1] == match[-1]));
+                do
+                {
+                    ip = ref Subtract(ref ip, 1);
+                    match = ref Subtract(ref match, 1);
+                }
+                while ((Gt(ref ip, ref anchor) & Gt(ref match, ref lowLimit)) && (Subtract(ref ip, 1) == Subtract(ref match, 1)));
             }
 
             // Encode Literals
             {
-                uint litLength = (uint)(ip - anchor);
-                token = op++;
-                if (limited && (op + litLength + (2 + 1 + LASTLITERALS) + (litLength / 255) > olimit))
+                uint litLength = (uint)Diff(ref ip, ref anchor);
+                token = ref op;
+                op = ref Add(ref op, 1);
+                if (limited && ((nint)litLength + (2 + 1 + LASTLITERALS) + (nint)(litLength / 255) > Diff(ref olimit, ref op)))
+                {
                     return 0;   // cannot compress within dst budget
+                }
+
                 if (litLength >= RUN_MASK)
                 {
                     uint len = litLength - RUN_MASK;
-                    *token = (byte)(RUN_MASK << ML_BITS);
-                    for (; len >= 255; len -= 255) *op++ = 255;
-                    *op++ = (byte)len;
+                    token = (byte)(RUN_MASK << ML_BITS);
+                    for (; len >= 255; len -= 255)
+                    {
+                        op = 255;
+                        op = ref Add(ref op, 1);
+                    }
+                    op = (byte)len;
+                    op = ref Add(ref op, 1);
                 }
-                else *token = (byte)(litLength << ML_BITS);
+                else
+                {
+                    token = (byte)(litLength << ML_BITS);
+                }
 
                 // Copy Literals
-                WildCopy8(op, anchor, op + litLength);
-                op += litLength;
+                WildCopy8(ref op, ref anchor, ref Add(ref op, litLength));
+                op = ref Add(ref op, litLength);
             }
 
         _next_match:
             // Encode Offset
-            Write16(op, (ushort)(ip - match)); op += 2;
+            Write16(ref op, (ushort)Diff(ref ip, ref match));
+            op = ref Add(ref op, 2);
 
             // Encode MatchLength
             {
-                uint matchCode = Count(ip + MINMATCH, match + MINMATCH, matchlimit);
-                ip += (nuint)matchCode + MINMATCH;
+                uint matchCode = Count(ref Add(ref ip, MINMATCH), ref Add(ref match, MINMATCH), ref matchlimit);
+                ip = ref Add(ref ip, (nint)matchCode + MINMATCH);
 
-                if (limited && (op + (1 + LASTLITERALS) + ((matchCode + 240) / 255) > olimit))
+                if (limited && ((1 + LASTLITERALS) + (nint)((matchCode + 240) / 255) > Diff(ref olimit, ref op)))
+                {
                     return 0;
+                }
 
                 if (matchCode >= ML_MASK)
                 {
-                    *token += (byte)ML_MASK;
+                    token += (byte)ML_MASK;
                     matchCode -= ML_MASK;
-                    Write32(op, 0xFFFFFFFF);
+                    Write32(ref op, 0xFFFFFFFF);
                     while (matchCode >= 4 * 255)
                     {
-                        op += 4;
-                        Write32(op, 0xFFFFFFFF);
+                        op = ref Add(ref op, 4);
+                        Write32(ref op, 0xFFFFFFFF);
                         matchCode -= 4 * 255;
                     }
-                    op += matchCode / 255;
-                    *op++ = (byte)(matchCode % 255);
+                    op = ref Add(ref op, matchCode / 255);
+                    op = (byte)(matchCode % 255);
+                    op = ref Add(ref op, 1);
                 }
                 else
-                    *token += (byte)matchCode;
+                {
+                    token += (byte)matchCode;
+                }
             }
 
-            anchor = ip;
+            anchor = ref ip;
 
             // Test end of chunk
-            if (ip >= mflimitPlusOne) break;
+            if (Diff(ref ip, ref @base) >= mflimitPlusOne)
+            {
+                break;
+            }
 
             // Fill table, and test next position.
             // First, the position after the previous occurrence of ip-1, if it matches 8+ bytes.
             {
-                uint h = HashPosition<TTable>(ip);
-                uint curIndex = (uint)(ip - @base);
-                uint hPrev = HashPosition<TTable>(ip - 1);
+                uint h = HashPosition<TTable>(ref ip);
+                uint curIndex = (uint)Diff(ref ip, ref @base);
+                uint hPrev = HashPosition<TTable>(ref Subtract(ref ip, 1));
                 uint prevIndex = GetIndexOnHash<TTable>(hPrev, hashTable);
                 uint matchIndex;
                 PutIndexOnHash<TTable>(curIndex - 1, hPrev, hashTable);
                 {
                     uint ctxIndex = prevIndex + 1;   // usedTable == 0 (noDictIssue)
                     if ((byU16 || (ctxIndex + LZ4_DISTANCE_MAX >= curIndex))
-                        && Match8(@base + ctxIndex, ip))
+                        && Match8(ref Add(ref @base, ctxIndex), ref ip))
                     {
                         matchIndex = ctxIndex;
                     }
@@ -242,42 +323,54 @@ internal static unsafe class LZ4Fast
                         matchIndex = GetIndexOnHash<TTable>(h, hashTable);
                     }
                 }
-                match = @base + matchIndex;
+                match = ref Add(ref @base, matchIndex);
                 PutIndexOnHash<TTable>(curIndex, h, hashTable);
                 if ((byU16 || (matchIndex + LZ4_DISTANCE_MAX >= curIndex))
-                    && (Read32(match) == Read32(ip)))
+                    && (Read32(ref match) == Read32(ref ip)))
                 {
-                    token = op++;
-                    *token = 0;
+                    token = ref op;
+                    op = ref Add(ref op, 1);
+                    token = 0;
                     goto _next_match;
                 }
             }
 
             // Prepare next loop
-            forwardH = HashPosition<TTable>(++ip);
+            ip = ref Add(ref ip, 1);
+            forwardH = HashPosition<TTable>(ref ip);
         }
 
     _last_literals:
         // Encode Last Literals
         {
-            nuint lastRun = (nuint)(iend - anchor);
-            if (limited && (op + lastRun + 1 + ((lastRun + 255 - RUN_MASK) / 255) > olimit))
+            nint lastRun = Diff(ref iend, ref anchor);
+            if (limited && (lastRun + 1 + ((lastRun + 255 - (nint)RUN_MASK) / 255) > Diff(ref olimit, ref op)))
+            {
                 return 0;
+            }
+
             if (lastRun >= RUN_MASK)
             {
-                nuint accumulator = lastRun - RUN_MASK;
-                *op++ = (byte)(RUN_MASK << ML_BITS);
-                for (; accumulator >= 255; accumulator -= 255) *op++ = 255;
-                *op++ = (byte)accumulator;
+                nint accumulator = lastRun - (nint)RUN_MASK;
+                op = (byte)(RUN_MASK << ML_BITS);
+                op = ref Add(ref op, 1);
+                for (; accumulator >= 255; accumulator -= 255)
+                {
+                    op = 255;
+                    op = ref Add(ref op, 1);
+                }
+                op = (byte)accumulator;
+                op = ref Add(ref op, 1);
             }
             else
             {
-                *op++ = (byte)(lastRun << ML_BITS);
+                op = (byte)(lastRun << ML_BITS);
+                op = ref Add(ref op, 1);
             }
-            Buffer.MemoryCopy(anchor, op, lastRun, lastRun);
-            op += lastRun;
+            Move(ref op, ref anchor, lastRun);
+            op = ref Add(ref op, lastRun);
         }
 
-        return (int)(op - dest);
+        return (int)Diff(ref op, ref dest);
     }
 }

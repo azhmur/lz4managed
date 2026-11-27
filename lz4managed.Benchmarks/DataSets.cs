@@ -22,7 +22,10 @@ public sealed class DataSet(string name, Func<byte[]> load, int blockSize = 0)
         int size = Size(maxBytes);
         int blockSize = Math.Min(BlockSize, size);
         for (int pos = 0; pos < size; pos += blockSize)
+        {
             list.Add(new ArraySegment<byte>(data, pos, Math.Min(blockSize, size - pos)));
+        }
+
         return [.. list];
     }
 

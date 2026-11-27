@@ -29,7 +29,10 @@ internal static class TestData
                 int maxDist = Math.Min(pos, rng.Next(4) == 0 ? 65535 : 4096);
                 int dist = 1 + rng.Next(maxDist);
                 int len = rng.Next(8) == 0 ? 4 + rng.Next(300) : 4 + rng.Next(24);
-                for (int i = 0; i < len && pos < size; i++, pos++) data[pos] = data[pos - dist];
+                for (int i = 0; i < len && pos < size; i++, pos++)
+                {
+                    data[pos] = data[pos - dist];
+                }
             }
             else
             {
@@ -42,6 +45,7 @@ internal static class TestData
                 }
             }
         }
+
         return data;
     }
 
@@ -53,12 +57,23 @@ internal static class TestData
         int pos = 0;
         while (pos < size)
         {
-            int period = rng.Next(5) switch { 0 => 1, 1 => 2, 2 => 3, 3 => 4, _ => 1 + rng.Next(16) };
+            int period = rng.Next(5) switch
+            {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                3 => 4,
+                _ => 1 + rng.Next(16),
+            };
             int len = 1 + rng.Next(rng.Next(4) == 0 ? 70000 : 500);
             var pattern = new byte[period];
             rng.NextBytes(pattern);
-            for (int i = 0; i < len && pos < size; i++, pos++) data[pos] = pattern[i % period];
+            for (int i = 0; i < len && pos < size; i++, pos++)
+            {
+                data[pos] = pattern[i % period];
+            }
         }
+
         return data;
     }
 
@@ -71,9 +86,14 @@ internal static class TestData
         {
             int len = 2 + rng.Next(9);
             var sb = new StringBuilder(len);
-            for (int j = 0; j < len; j++) sb.Append((char)('a' + rng.Next(26)));
+            for (int j = 0; j < len; j++)
+            {
+                sb.Append((char)('a' + rng.Next(26)));
+            }
+
             vocab[i] = sb.ToString();
         }
+
         var text = new StringBuilder(size + 64);
         while (text.Length < size)
         {
@@ -81,6 +101,7 @@ internal static class TestData
             text.Append(vocab[(int)(r * r * r * vocab.Length)]);
             text.Append(rng.Next(12) == 0 ? ".\n" : " ");
         }
+
         return Encoding.ASCII.GetBytes(text.ToString(0, size));
     }
 
@@ -102,6 +123,7 @@ internal static class TestData
             var bytes = File.ReadAllBytes(f);
             ms.Write(bytes);
         }
+
         return ms.ToArray();
     }
 
@@ -112,7 +134,10 @@ internal static class TestData
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir != null && !File.Exists(Path.Combine(dir.FullName, "lz4managed.slnx")))
+        {
             dir = dir.Parent;
+        }
+
         return dir?.FullName ?? throw new DirectoryNotFoundException("repository root (lz4managed.slnx) not found");
     }
 }

@@ -1,4 +1,4 @@
-﻿using BenchmarkDotNet.Columns;
+using BenchmarkDotNet.Columns;
 using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Diagnosers;
 using BenchmarkDotNet.Exporters;
@@ -40,9 +40,17 @@ internal sealed class ThroughputColumn : IColumn
     public string GetValue(Summary summary, BenchmarkDotNet.Running.BenchmarkCase benchmarkCase, SummaryStyle style)
     {
         double? meanNs = summary[benchmarkCase]?.ResultStatistics?.Mean;
-        if (meanNs is not > 0) return "-";
+        if (meanNs is not > 0)
+        {
+            return "-";
+        }
+
         var parameters = benchmarkCase.Parameters.Items.ToDictionary(p => p.Name, p => (object?)p.Value);
-        if (parameters.GetValueOrDefault(nameof(CodecBenchmarkBase.DataSet)) is not string dataSet) return "-";
+        if (parameters.GetValueOrDefault(nameof(CodecBenchmarkBase.DataSet)) is not string dataSet)
+        {
+            return "-";
+        }
+
         long bytes = CodecBenchmarkBase.ProcessedBytes(benchmarkCase.Descriptor.Type, dataSet, parameters);
         return (bytes / meanNs.Value * 1e3).ToString("F1");   // bytes/ns * 1e9 / 1e6
     }

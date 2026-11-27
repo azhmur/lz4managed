@@ -16,7 +16,6 @@ public abstract class CodecBenchmarkBase
 
     protected ArraySegment<byte>[] Blocks = [];
     protected byte[] Dst = [];
-    private byte[] _dstCheck = [];
 
     /// <summary>Upper bound of the processed input, in bytes (0 : no limit).</summary>
     protected virtual int MaxBytes => 0;
@@ -26,19 +25,6 @@ public abstract class CodecBenchmarkBase
         Blocks = DataSets.Get(DataSet).Blocks(MaxBytes);
         int maxBlock = Blocks.Max(b => b.Count);
         Dst = new byte[LZ4Codec.CompressBound(maxBlock)];
-        _dstCheck = new byte[Dst.Length];
-    }
-
-    /// <summary>Verifies once that managed and native compressors produce identical output.</summary>
-    protected void CheckIdentical(Func<ArraySegment<byte>, byte[], int> native, Func<ArraySegment<byte>, byte[], int> managed)
-    {
-        foreach (var b in Blocks)
-        {
-            int n = native(b, _dstCheck);
-            int m = managed(b, Dst);
-            if (n != m || !_dstCheck.AsSpan(0, n).SequenceEqual(Dst.AsSpan(0, m)))
-                throw new InvalidOperationException($"{GetType().Name} / {DataSet} : managed output differs from native");
-        }
     }
 
     /// <summary>Bytes of uncompressed data processed by one operation (used by the MB/s column).</summary>
@@ -46,7 +32,10 @@ public abstract class CodecBenchmarkBase
     {
         var instance = (CodecBenchmarkBase)Activator.CreateInstance(benchmarkType)!;
         foreach (var (name, value) in parameters)
+        {
             benchmarkType.GetProperty(name)?.SetValue(instance, value);
+        }
+
         return DataSets.Get(dataSet).Size(instance.MaxBytes);
     }
 }
@@ -58,17 +47,17 @@ public class CompressFast : CodecBenchmarkBase
     public int Acceleration { get; set; }
 
     [GlobalSetup]
-    public void Setup()
-    {
-        SetupBlocks();
-        CheckIdentical((s, d) => LZ4Native.CompressFast(s, d, Acceleration), (s, d) => LZ4Codec.Compress(s, d, Acceleration));
-    }
+    public void Setup() => SetupBlocks();
 
     [Benchmark(Baseline = true)]
     public long Native()
     {
         long total = 0;
-        foreach (var b in Blocks) total += LZ4Native.CompressFast(b, Dst, Acceleration);
+        foreach (var b in Blocks)
+        {
+            total += LZ4Native.CompressFast(b, Dst, Acceleration);
+        }
+
         return total;
     }
 
@@ -76,7 +65,11 @@ public class CompressFast : CodecBenchmarkBase
     public long Managed()
     {
         long total = 0;
-        foreach (var b in Blocks) total += LZ4Codec.Compress(b, Dst, Acceleration);
+        foreach (var b in Blocks)
+        {
+            total += LZ4Codec.Compress(b, Dst, Acceleration);
+        }
+
         return total;
     }
 }
@@ -95,17 +88,17 @@ public class CompressHC : CodecBenchmarkBase
     protected override int MaxBytes => Level >= 12 ? 2 << 20 : 0;
 
     [GlobalSetup]
-    public void Setup()
-    {
-        SetupBlocks();
-        CheckIdentical((s, d) => LZ4Native.CompressHCReusedState(s, d, Level), (s, d) => LZ4Codec.CompressHC(s, d, Level));
-    }
+    public void Setup() => SetupBlocks();
 
     [Benchmark(Baseline = true)]
     public long Native()
     {
         long total = 0;
-        foreach (var b in Blocks) total += LZ4Native.CompressHCReusedState(b, Dst, Level);
+        foreach (var b in Blocks)
+        {
+            total += LZ4Native.CompressHCReusedState(b, Dst, Level);
+        }
+
         return total;
     }
 
@@ -113,7 +106,11 @@ public class CompressHC : CodecBenchmarkBase
     public long Managed()
     {
         long total = 0;
-        foreach (var b in Blocks) total += LZ4Codec.CompressHC(b, Dst, Level);
+        foreach (var b in Blocks)
+        {
+            total += LZ4Codec.CompressHC(b, Dst, Level);
+        }
+
         return total;
     }
 }
@@ -123,7 +120,7 @@ public class Decompress : CodecBenchmarkBase
 {
     private byte[][] _compressed = [];
     private byte[] _out = [];
-    ???
+
     [GlobalSetup]
     public void Setup()
     {
@@ -134,12 +131,6 @@ public class Decompress : CodecBenchmarkBase
             return c[..LZ4Native.CompressFast(b, c, 1)];
         }).ToArray();
         _out = new byte[Blocks.Max(b => b.Count)];
-        for (int i = 0; i < Blocks.Length; i++)
-        {
-            int r = LZ4Codec.Decompress(_compressed[i], _out);
-            if (r != Blocks[i].Count || !_out.AsSpan(0, r).SequenceEqual(Blocks[i]))
-                throw new InvalidOperationException($"Decompress / {DataSet} : managed decompression failed");
-        }
     }
 
     [Benchmark(Baseline = true)]
@@ -147,7 +138,10 @@ public class Decompress : CodecBenchmarkBase
     {
         long total = 0;
         for (int i = 0; i < _compressed.Length; i++)
+        {
             total += LZ4Native.Decompress(_compressed[i], _out.AsSpan(0, Blocks[i].Count));
+        }
+
         return total;
     }
 
@@ -156,7 +150,10 @@ public class Decompress : CodecBenchmarkBase
     {
         long total = 0;
         for (int i = 0; i < _compressed.Length; i++)
+        {
             total += LZ4Codec.Decompress(_compressed[i], _out.AsSpan(0, Blocks[i].Count));
+        }
+
         return total;
     }
 }

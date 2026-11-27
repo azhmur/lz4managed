@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using LZ4Managed.Internal;
 
 namespace LZ4Managed;
@@ -6,7 +7,7 @@ namespace LZ4Managed;
 /// Fully managed implementation of the LZ4 block format, ported from the reference C implementation (lz4.c, lz4hc.c).
 /// Compressed output is byte-identical to the native library for the same input and parameters.
 /// </summary>
-public static unsafe class LZ4Codec
+public static class LZ4Codec
 {
     /// <summary>LZ4_MAX_INPUT_SIZE</summary>
     public const int MaxInputSize = 0x7E000000;
@@ -45,11 +46,8 @@ public static unsafe class LZ4Codec
     /// <returns>Number of bytes written into destination, or 0 if it doesn't fit.</returns>
     public static int Compress(ReadOnlySpan<byte> source, Span<byte> destination, int acceleration = DefaultAcceleration)
     {
-        fixed (byte* src = source)
-        fixed (byte* dst = destination)
-        {
-            return LZ4Fast.Compress(src, dst, source.Length, destination.Length, acceleration);
-        }
+        return LZ4Fast.Compress(ref MemoryMarshal.GetReference(source), ref MemoryMarshal.GetReference(destination),
+            source.Length, destination.Length, acceleration);
     }
 
     /// <summary>
@@ -63,11 +61,8 @@ public static unsafe class LZ4Codec
     public static int CompressHC(ReadOnlySpan<byte> source, Span<byte> destination, int level = HCDefaultLevel,
         bool favorDecompressionSpeed = false)
     {
-        fixed (byte* src = source)
-        fixed (byte* dst = destination)
-        {
-            return LZ4HC.Compress(src, dst, source.Length, destination.Length, level, favorDecompressionSpeed);
-        }
+        return LZ4HC.Compress(ref MemoryMarshal.GetReference(source), ref MemoryMarshal.GetReference(destination),
+            source.Length, destination.Length, level, favorDecompressionSpeed);
     }
 
     /// <summary>
@@ -79,11 +74,8 @@ public static unsafe class LZ4Codec
     /// or references data outside of it (-3).</returns>
     public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination)
     {
-        fixed (byte* src = source)
-        fixed (byte* dst = destination)
-        {
-            return LZ4Decoder.DecompressSafe(src, dst, source.Length, destination.Length);
-        }
+        return LZ4Decoder.DecompressSafe(ref MemoryMarshal.GetReference(source), ref MemoryMarshal.GetReference(destination),
+            source.Length, destination.Length);
     }
 
     /// <summary>Convenience helper : compresses into a new array of the exact compressed size.</summary>
@@ -101,7 +93,10 @@ public static unsafe class LZ4Codec
         byte[] result = GC.AllocateUninitializedArray<byte>(decompressedSize);
         int size = Decompress(source, result);
         if (size != decompressedSize)
+        {
             throw new InvalidDataException(size < 0 ? $"Malformed LZ4 block (error {size})" : "Unexpected decompressed size");
+        }
+
         return result;
     }
 }

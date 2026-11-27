@@ -48,7 +48,7 @@ Not ported (yet): frame format (`lz4frame.c`), streaming / dictionary compressio
 | `lz4managed/Internal/LZ4Fast.cs` | port of `LZ4_compress_generic_validated()` (byU16 / byU32 tables, JIT-specialized by generic value-type directives) |
 | `lz4managed/Internal/LZ4HC.cs` | port of `lz4hc.c` (single-shot) |
 | `lz4managed/Internal/LZ4Decoder.cs` | port of `LZ4_decompress_generic()` |
-| `native/build-native.cmd` | builds `native/bin/lz4native.dll` (MSVC x64, `/O2 /GL`) from the submodule |
+| `native/build-native.cmd` | builds `native/bin/lz4native.dll` (MSVC x64, `/O2 /GL /arch:AVX2`; override with `LZ4_ARCH`, e.g. `AVX512`) from the submodule |
 | `shared/` | P/Invoke bindings to the native library, test data generators |
 | `lz4managed.Tests/` | validation of the managed port against the native implementation (xunit) |
 | `lz4managed.Benchmarks/` | throughput comparison managed vs native |
@@ -69,7 +69,7 @@ dotnet run   --project lz4managed.Benchmarks -c Release -- --filter * --inProces
 
 The benchmarks use [BenchmarkDotNet](https://benchmarkdotnet.org). Each class (`CompressFast`, `CompressHC`, `Decompress`)
 runs over 7 data sets, with native as the baseline. The `Ratio` column is managed time relative to native, and `MB/s`
-is throughput on uncompressed data. Before measuring, setup checks that the managed output is identical to native.
+is throughput on uncompressed data. The benchmarks don't validate output; the test project does that.
 Reports are written to `BenchmarkDotNet.Artifacts/results/` (GitHub markdown included).
 
 ### Validation tests
@@ -77,9 +77,9 @@ Reports are written to `BenchmarkDotNet.Artifacts/results/` (GitHub markdown inc
 Each test compares managed and native results:
 
 - **Fast compression**: 8 data sets (random, synthetic compressible / low compressible / repetitive / text, zeros,
-  the lz4 sources, `System.Private.CoreLib.dll`) × 32 sizes around the internal limits (0..13 bytes, 64 KB + 11 table switch,
-  up to the whole 15 MB CoreLib) × accelerations 1..65537 and out of range values: output must be byte-identical.
-- **Limited output**: destination buffers smaller than the bound (0, 1, compressed size ± 1, ...): same return value,
+  the lz4 sources, `System.Private.CoreLib.dll`) Ã— 32 sizes around the internal limits (0..13 bytes, 64 KB + 11 table switch,
+  up to the whole 15 MB CoreLib) Ã— accelerations 1..65537 and out of range values: output must be byte-identical.
+- **Limited output**: destination buffers smaller than the bound (0, 1, compressed size Â± 1, ...): same return value,
   same output, nothing written beyond the destination (guard bytes).
 - **HC compression**: levels -1..13 on all data sets, favor-decompression-speed at 10-12, limited output.
 - **Decompression**: valid blocks with any destination capacity; corrupted blocks (bit flips, overwrites, truncation,
@@ -92,14 +92,21 @@ All 62 tests pass.
 ## Benchmark results
 
 Full tables: [benchmark-results.md](benchmark-results.md). These come from a short BenchmarkDotNet run (in-process,
-3 iterations of about 100 ms per case), so treat them as indicative. Test machine: i7-12700K, .NET 11, native built with MSVC x64 `/O2 /GL`.
+3 iterations of about 100 ms per case), so treat them as indicative. Test machine: i7-12700K, .NET 11, native built with MSVC x64 `/O2 /GL /arch:AVX2`.
 
 | Operation | Managed time vs native (lower is better) | Typical throughput (MB/s) |
 |---|---|---|
-| compress fast, acceleration 1 | −1% to +5% | 640–1170 (23,000 on random data) |
-| compress fast, acceleration 8 | 0% to +9% | 780–1870 |
-| compress HC 2 / 9 / 12 | −17% to +5% (HC 12 is mostly faster) | 2: 260–400, 9: 40–160, 12: 20–72 |
-| decompress | −9% to +5% | 4,400–6,600 (30,000 on random data) |
+| compress fast, acceleration 1 | âˆ’2% to +2% | 660â€“1,170 (22,900 on random data) |
+| compress fast, acceleration 8 | âˆ’1% to +3% | 800â€“1,860 |
+| compress HC 2 | âˆ’1% to +7% | 250â€“390 |
+| compress HC 9 | âˆ’11% to +10% | 42â€“142 |
+| compress HC 12 | âˆ’15% to âˆ’1% (always faster) | 20â€“73 |
+| decompress | âˆ’7% to +5% | 4,280â€“6,890 (28,200 on random data) |
+
+These results are for the `ref byte` implementation (managed references, no pinning), against native built with
+`/arch:AVX2`. That is the same instruction set level the JIT uses on this CPU (x86-64-v3; no AVX-512 on Alder Lake).
+Native gained little from AVX2 over the default SSE2 build: LZ4 is mostly scalar code. The largest change is HC
+level 2, where native got about 5% faster.
 
 The native HC baseline reuses an initialized state (`LZ4_initStreamHC` + `LZ4_compress_HC_extStateHC_fastReset`).
 Plain `LZ4_compress_HC()` allocates its state on every call (`LZ4HC_HEAPMODE=1` by default), which makes it up to

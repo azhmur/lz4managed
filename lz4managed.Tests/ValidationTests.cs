@@ -26,7 +26,10 @@ public class ValidationTests(ITestOutputHelper output)
     public static IEnumerable<object[]> DataSets()
     {
         foreach (var kind in new[] { "random", "compressible", "lowcompressible", "repetitive", "text", "zeros" })
+        {
             yield return [kind];
+        }
+
         yield return ["lz4sources"];
         yield return ["corelib"];
     }
@@ -46,7 +49,11 @@ public class ValidationTests(ITestOutputHelper output)
 
     private static byte[] Slice(byte[] data, int size, int seed)
     {
-        if (size >= data.Length) return data;
+        if (size >= data.Length)
+        {
+            return data;
+        }
+
         int start = new Random(seed).Next(data.Length - size);
         return data.AsSpan(start, size).ToArray();
     }
@@ -54,11 +61,17 @@ public class ValidationTests(ITestOutputHelper output)
     private static IEnumerable<byte[]> Samples(string kind, int maxSize = int.MaxValue)
     {
         foreach (int size in s_sizes.Where(s => s <= maxSize))
+        {
             yield return Generate(kind, size, size * 31 + kind.Length);
+        }
+
         if (kind is "lz4sources" or "corelib")
         {
             byte[] full = kind == "lz4sources" ? s_sources.Value : s_corelib.Value;
-            if (full.Length <= maxSize) yield return full;
+            if (full.Length <= maxSize)
+            {
+                yield return full;
+            }
         }
     }
 
@@ -74,7 +87,9 @@ public class ValidationTests(ITestOutputHelper output)
     private static void AssertGuard(byte[] buffer, int capacity, string what)
     {
         for (int i = capacity; i < buffer.Length; i++)
+        {
             Assert.True(buffer[i] == GuardByte, $"{what} : write beyond capacity at +{i - capacity}");
+        }
     }
 
     private static void AssertRoundTrip(byte[] src, ReadOnlySpan<byte> compressed)
@@ -99,7 +114,9 @@ public class ValidationTests(ITestOutputHelper output)
         output.WriteLine($"native lz4 version : {LZ4Native.LZ4_versionNumber()}");
         Assert.True(LZ4Native.LZ4_versionNumber() >= 11000);
         foreach (int s in new[] { -1, 0, 1, 1000, LZ4Codec.MaxInputSize, LZ4Codec.MaxInputSize + 1, int.MaxValue })
+        {
             Assert.Equal(LZ4Native.LZ4_compressBound(s), LZ4Codec.CompressBound(s));
+        }
     }
 
     [Theory]
@@ -113,7 +130,11 @@ public class ValidationTests(ITestOutputHelper output)
             int bound = LZ4Codec.CompressBound(src.Length);
             foreach (int accel in accelerations)
             {
-                if (src.Length > 300_000 && accel is not (1 or 8)) continue;
+                if (src.Length > 300_000 && accel is not (1 or 8))
+                {
+                    continue;
+                }
+
                 var expected = new byte[bound];
                 int expectedSize = LZ4Native.CompressFast(src, expected, accel);
 
@@ -167,7 +188,9 @@ public class ValidationTests(ITestOutputHelper output)
     public static IEnumerable<object[]> HCLevels()
     {
         foreach (int level in new[] { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 })
+        {
             yield return [level];
+        }
     }
 
     [Theory]
@@ -271,7 +294,9 @@ public class ValidationTests(ITestOutputHelper output)
                     Assert.Equal(expectedSize, actualSize);
                     AssertGuard(actual, cap, $"compressHC limited cap={cap}");
                     if (actualSize > 0)
+                    {
                         Assert.True(expected.AsSpan(0, expectedSize).SequenceEqual(actual.AsSpan(0, actualSize)));
+                    }
                 }
             }
         }
@@ -289,7 +314,9 @@ public class ValidationTests(ITestOutputHelper output)
         Assert.True(expectedR == actualR, $"{what} : native returned {expectedR}, managed {actualR}");
         AssertGuard(actual, capacity, what);
         if (actualR >= 0)
+        {
             Assert.True(expected.AsSpan(0, actualR).SequenceEqual(actual.AsSpan(0, actualR)), $"{what} : decoded data differs");
+        }
     }
 
     [Theory]
@@ -306,7 +333,9 @@ public class ValidationTests(ITestOutputHelper output)
 
                 var capacities = new SortedSet<int> { 0, 1, src.Length - 1, src.Length, src.Length + 1, src.Length + 100, src.Length / 2, src.Length - 13, src.Length - 64 };
                 foreach (int cap in capacities.Where(c => c >= 0))
+                {
                     AssertSameDecode(compressed, cap, $"{kind} size={src.Length} hc={hc} cap={cap}");
+                }
             }
         }
     }
@@ -319,7 +348,11 @@ public class ValidationTests(ITestOutputHelper output)
         int cases = 0;
         foreach (var src in Samples(kind, 70000))
         {
-            if (src.Length == 0) continue;
+            if (src.Length == 0)
+            {
+                continue;
+            }
+
             byte[] compressed = new byte[LZ4Codec.CompressBound(src.Length)];
             int cSize = LZ4Native.CompressFast(src, compressed, 1);
             compressed = compressed.AsSpan(0, cSize).ToArray();
@@ -332,7 +365,10 @@ public class ValidationTests(ITestOutputHelper output)
                     case 0: // bit flips
                         corrupted = (byte[])compressed.Clone();
                         for (int k = 0, n = 1 + rng.Next(3); k < n; k++)
+                        {
                             corrupted[rng.Next(corrupted.Length)] ^= (byte)(1 << rng.Next(8));
+                        }
+
                         break;
                     case 1: // random byte overwrite
                         corrupted = (byte[])compressed.Clone();
@@ -362,7 +398,14 @@ public class ValidationTests(ITestOutputHelper output)
             int len = rng.Next(i % 10 == 0 ? 2000 : 64);
             byte[] garbage = TestData.Random(len, i);
             // bias towards structurally plausible tokens sometimes
-            if (i % 3 == 0) for (int k = 0; k < garbage.Length; k += 1 + rng.Next(8)) garbage[k] &= 0x3F;
+            if (i % 3 == 0)
+            {
+                for (int k = 0; k < garbage.Length; k += 1 + rng.Next(8))
+                {
+                    garbage[k] &= 0x3F;
+                }
+            }
+
             int cap = rng.Next(i % 7 == 0 ? 70000 : 300);
             AssertSameDecode(garbage, cap, $"garbage #{i} len={len} cap={cap}");
         }
@@ -384,8 +427,12 @@ public class ValidationTests(ITestOutputHelper output)
             [0x40, 1, 2, 3, 4, 0x01, 0x00],           // match too close to the end
         ];
         foreach (var block in blocks)
+        {
             foreach (int cap in new[] { 0, 1, 5, 10, 20, 100, 1000, 70000 })
+            {
                 AssertSameDecode(block, cap, $"block [{Convert.ToHexString(block)}] cap={cap}");
+            }
+        }
     }
 
     // ------------------------------------------------------------------ randomized differential test
@@ -396,7 +443,13 @@ public class ValidationTests(ITestOutputHelper output)
         var rng = new Random(20261127);
         for (int i = 0; i < 3000; i++)
         {
-            int size = rng.Next(4) switch { 0 => rng.Next(64), 1 => rng.Next(4096), 2 => rng.Next(70000), _ => rng.Next(300_000) };
+            int size = rng.Next(4) switch
+            {
+                0 => rng.Next(64),
+                1 => rng.Next(4096),
+                2 => rng.Next(70000),
+                _ => rng.Next(300_000)
+            };
             byte[] src = rng.Next(5) switch
             {
                 0 => TestData.Random(size, i),
@@ -413,8 +466,16 @@ public class ValidationTests(ITestOutputHelper output)
             var expected = new byte[cap];
             var actual = new byte[cap];
             int e, a;
-            if (mode == 0) { e = LZ4Native.CompressFast(src, expected, param); a = LZ4Codec.Compress(src, actual, param); }
-            else { e = LZ4Native.CompressHC(src, expected, param); a = LZ4Codec.CompressHC(src, actual, param); }
+            if (mode == 0)
+            {
+                e = LZ4Native.CompressFast(src, expected, param);
+                a = LZ4Codec.Compress(src, actual, param);
+            }
+            else
+            {
+                e = LZ4Native.CompressHC(src, expected, param);
+                a = LZ4Codec.CompressHC(src, actual, param);
+            }
 
             Assert.True(e == a, $"#{i} mode={mode} param={param} size={size} cap={cap} : native {e}, managed {a}");
             if (a > 0)

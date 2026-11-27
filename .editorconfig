@@ -1,0 +1,38 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = crlf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{csproj,slnx,props,targets,xml}]
+indent_style = space
+indent_size = 2
+
+[*.cs]
+indent_style = space
+indent_size = 4
+
+# braces on their own line (Allman)
+csharp_new_line_before_open_brace = all
+csharp_new_line_before_else = true
+csharp_new_line_before_catch = true
+csharp_new_line_before_finally = true
+
+# one statement per line
+csharp_preserve_single_line_statements = false
+csharp_preserve_single_line_blocks = true   # keeps auto-properties { get; set; } on one line
+
+# braces on every if / else / for / foreach / while / do / using / lock / fixed body
+csharp_prefer_braces = true:warning
+dotnet_diagnostic.IDE0011.severity = warning
+
+# indentation
+csharp_indent_case_contents = true
+csharp_indent_switch_labels = true
+csharp_indent_labels = one_less_than_current
+
+# git's own format uses tabs
+[.gitmodules]
+indent_style = tab

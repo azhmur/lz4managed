@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static LZ4Managed.Internal.Mem;
+using static System.Runtime.CompilerServices.Unsafe;
 
 namespace LZ4Managed.Internal;
 
@@ -11,6 +12,11 @@ namespace LZ4Managed.Internal;
 /// covering the three strategies : lz4mid (level 2), lz4hc hash chain (levels 3-9), lz4opt optimal parser (levels 10-12).
 /// Output is byte-identical to the native implementation.
 /// </summary>
+/// <remarks>
+/// Positions are managed references (<c>ref byte</c>). In single-shot mode, the prefix (hc4->prefixStart) is the source :
+/// it is passed explicitly as <c>prefixPtr</c>. The C helpers updating ip / op / anchor through pointers to pointers
+/// (LZ4HC_encodeSequence, LZ4HC_encodeLastLiterals) return the number of bytes written instead.
+/// </remarks>
 internal static unsafe class LZ4HC
 {
     public const int CLEVEL_MIN = 2;
@@ -34,7 +40,13 @@ internal static unsafe class LZ4HC
     private const int SEQ_PRICE_FDS = 1;
     private const int SEQ_SEARCH_DIST = 4;
 
-    private enum Strategy { Mid, HC, Opt }
+    /// <summary>Returned by EncodeSequence / EncodeLastLiterals when dst is too small (limitedOutput).</summary>
+    private const nint Overflow = -1;
+
+    private enum Strategy
+    {
+        Mid, HC, Opt
+    }
 
     private readonly struct CParams(Strategy strat, int nbSearches, int targetLength, int nbSearchesSeq)
     {
@@ -63,7 +75,11 @@ internal static unsafe class LZ4HC
 
     private static CParams GetCLevelParams(int cLevel)
     {
-        if (cLevel < 1) cLevel = CLEVEL_DEFAULT;
+        if (cLevel < 1)
+        {
+            cLevel = CLEVEL_DEFAULT;
+        }
+
         cLevel = Math.Min(CLEVEL_MAX, cLevel);
         return ClTable[cLevel];
     }
@@ -86,12 +102,11 @@ internal static unsafe class LZ4HC
         public int Back;   // negative value
     }
 
-    /// <summary>LZ4HC_CCtx_internal (without the dictionary related fields, unused by single-shot compression).</summary>
+    /// <summary>LZ4HC_CCtx_internal (without prefixStart, passed as prefixPtr, nor the dictionary related fields).</summary>
     private struct Ctx
     {
         public uint* HashTable;
         public ushort* ChainTable;
-        public byte* PrefixStart;
         public uint DictLimit;
         public uint LowLimit;
         public uint NextToUpdate;
@@ -112,31 +127,51 @@ internal static unsafe class LZ4HC
     // ---------------------------------------------------------------- hashing
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint HashPtr(byte* p) => (Read32(p) * 2654435761U) >> ((MINMATCH * 8) - HASH_LOG);
+    private static uint HashPtr(ref byte p) => (Read32(ref p) * 2654435761U) >> ((MINMATCH * 8) - HASH_LOG);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint MidHash4Ptr(byte* p) => (Read32(p) * 2654435761U) >> (32 - MID_HASHLOG);
+    private static uint MidHash4Ptr(ref byte p) => (Read32(ref p) * 2654435761U) >> (32 - MID_HASHLOG);
 
     /// <summary>LZ4MID_hash7 of LZ4_readLE64 : hashes the lower 56 bits.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint MidHash8Ptr(byte* p) => (uint)(((Read64(p) << (64 - 56)) * 58295818150454627UL) >> (64 - MID_HASHLOG));
+    private static uint MidHash8Ptr(ref byte p) => (uint)(((Read64(ref p) << (64 - 56)) * 58295818150454627UL) >> (64 - MID_HASHLOG));
 
     // ---------------------------------------------------------------- entry point
 
     /// <summary>
     /// LZ4_compress_HC() equivalent. favorDecSpeed matches LZ4_favorDecompressionSpeed() (only used by levels >= 10).
     /// </summary>
-    public static int Compress(byte* src, byte* dst, int srcSize, int dstCapacity, int compressionLevel, bool favorDecSpeed)
+    public static int Compress(ref byte src, ref byte dst, int srcSize, int dstCapacity, int compressionLevel, bool favorDecSpeed)
     {
         // LZ4_setCompressionLevel()
-        if (compressionLevel < 1) compressionLevel = CLEVEL_DEFAULT;
-        if (compressionLevel > CLEVEL_MAX) compressionLevel = CLEVEL_MAX;
+        if (compressionLevel < 1)
+        {
+            compressionLevel = CLEVEL_DEFAULT;
+        }
+
+        if (compressionLevel > CLEVEL_MAX)
+        {
+            compressionLevel = CLEVEL_MAX;
+        }
+
         bool limit = dstCapacity < LZ4Codec.CompressBound(srcSize);
 
         // LZ4HC_compress_generic_internal() : input sanitization
-        if ((uint)srcSize > (uint)LZ4Codec.MaxInputSize) return 0;
-        if (dstCapacity < 1) return 0;
-        if (srcSize == 0) { *dst = 0; return 1; }
+        if ((uint)srcSize > (uint)LZ4Codec.MaxInputSize)
+        {
+            return 0;
+        }
+
+        if (dstCapacity < 1)
+        {
+            return 0;
+        }
+
+        if (srcSize == 0)
+        {
+            dst = 0;
+            return 1;
+        }
 
         Workspace ws = t_workspace ??= new Workspace();
         fixed (uint* hashTable = ws.HashTable)
@@ -149,7 +184,6 @@ internal static unsafe class LZ4HC
             Ctx ctx;
             ctx.HashTable = hashTable;
             ctx.ChainTable = chainTable;
-            ctx.PrefixStart = src;
             ctx.DictLimit = 64 * KB;
             ctx.LowLimit = 64 * KB;
             ctx.NextToUpdate = 64 * KB;
@@ -159,9 +193,9 @@ internal static unsafe class LZ4HC
             CParams cParam = GetCLevelParams(compressionLevel);
             return cParam.Strat switch
             {
-                Strategy.Mid => MidCompress(ref ctx, src, dst, srcSize, dstCapacity, limit),
-                Strategy.HC => CompressHashChain(ref ctx, src, dst, srcSize, dstCapacity, cParam.NbSearches, limit),
-                _ => CompressOptimal(ref ctx, src, dst, srcSize, dstCapacity,
+                Strategy.Mid => MidCompress(ref ctx, ref src, ref dst, srcSize, dstCapacity, limit),
+                Strategy.HC => CompressHashChain(ref ctx, ref src, ref dst, srcSize, dstCapacity, cParam.NbSearches, limit),
+                _ => CompressOptimal(ref ctx, ref src, ref dst, srcSize, dstCapacity,
                         cParam.NbSearches, cParam.NbSearchesSeq, cParam.TargetLength, limit, favorDecSpeed),
             };
         }
@@ -169,237 +203,300 @@ internal static unsafe class LZ4HC
 
     // ---------------------------------------------------------------- encoding
 
-    /// <summary>LZ4HC_encodeSequence() : returns true if the output buffer is too small (ip, op, anchor then unchanged).</summary>
+    /// <summary>
+    /// LZ4HC_encodeSequence() : encodes the literals [anchor, ip) and a match at ip into op.
+    /// Returns the number of bytes written into op, or <see cref="Overflow"/> if oend would be exceeded (limit only).
+    /// On success, the caller advances op by the returned size, ip by matchLength, and sets anchor = ip.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool EncodeSequence(ref byte* ip, ref byte* op, ref byte* anchor, int matchLength, int offset, bool limit, byte* oend)
+    private static nint EncodeSequence(ref byte ip, ref byte anchor, ref byte op, int matchLength, int offset, bool limit, ref byte oend)
     {
-        byte* token = op++;
+        ref byte token = ref op;
+        ref byte o = ref Add(ref op, 1);
 
         // Encode Literal length
         {
-            nuint litLen = (nuint)(ip - anchor);
-            if (limit && ((op + (litLen / 255) + litLen + (2 + 1 + LASTLITERALS)) > oend))
+            nint litLen = Diff(ref ip, ref anchor);
+            // Check output limit : op + litLen/255 + litLen + (2+1+LASTLITERALS) > oend
+            if (limit && ((litLen / 255) + litLen + (2 + 1 + LASTLITERALS) > Diff(ref oend, ref o)))
             {
-                op = token;
-                return true;
+                return Overflow;
             }
-            if (litLen >= RUN_MASK)
+
+            if (litLen >= (nint)RUN_MASK)
             {
-                nuint len = litLen - RUN_MASK;
-                *token = (byte)(RUN_MASK << ML_BITS);
-                for (; len >= 255; len -= 255) *op++ = 255;
-                *op++ = (byte)len;
+                nint len = litLen - (nint)RUN_MASK;
+                token = (byte)(RUN_MASK << ML_BITS);
+                for (; len >= 255; len -= 255)
+                {
+                    o = 255;
+                    o = ref Add(ref o, 1);
+                }
+                o = (byte)len;
+                o = ref Add(ref o, 1);
             }
             else
             {
-                *token = (byte)(litLen << ML_BITS);
+                token = (byte)(litLen << ML_BITS);
             }
 
             // Copy Literals
-            WildCopy8(op, anchor, op + litLen);
-            op += litLen;
+            WildCopy8(ref o, ref anchor, ref Add(ref o, litLen));
+            o = ref Add(ref o, litLen);
         }
 
         // Encode Offset
-        Write16(op, (ushort)offset); op += 2;
+        Write16(ref o, (ushort)offset);
+        o = ref Add(ref o, 2);
 
         // Encode MatchLength
         {
-            nuint mlCode = (nuint)matchLength - MINMATCH;
-            if (limit && (op + (mlCode / 255) + (1 + LASTLITERALS) > oend))
+            nint mlCode = (nint)matchLength - MINMATCH;
+            if (limit && ((mlCode / 255) + (1 + LASTLITERALS) > Diff(ref oend, ref o)))
             {
-                op = token;
-                return true;
+                return Overflow;
             }
-            if (mlCode >= ML_MASK)
+
+            if (mlCode >= (nint)ML_MASK)
             {
-                *token += (byte)ML_MASK;
-                mlCode -= ML_MASK;
-                for (; mlCode >= 510; mlCode -= 510) { *op++ = 255; *op++ = 255; }
-                if (mlCode >= 255) { mlCode -= 255; *op++ = 255; }
-                *op++ = (byte)mlCode;
+                token += (byte)ML_MASK;
+                mlCode -= (nint)ML_MASK;
+                for (; mlCode >= 510; mlCode -= 510)
+                {
+                    o = 255;
+                    Add(ref o, 1) = 255;
+                    o = ref Add(ref o, 2);
+                }
+                if (mlCode >= 255)
+                {
+                    mlCode -= 255;
+                    o = 255;
+                    o = ref Add(ref o, 1);
+                }
+                o = (byte)mlCode;
+                o = ref Add(ref o, 1);
             }
             else
             {
-                *token += (byte)mlCode;
+                token += (byte)mlCode;
             }
         }
 
-        // Prepare next loop
-        ip += matchLength;
-        anchor = ip;
-        return false;
+        return Diff(ref o, ref op);
     }
 
-    /// <summary>LZ4HC_encodeLastLiterals() (limitedOutput / notLimited) : returns true if dst is too small.</summary>
-    private static bool EncodeLastLiterals(ref byte* ip, ref byte* op, ref byte* anchor, byte* iend, bool limit, byte* oend)
+    /// <summary>
+    /// LZ4HC_encodeLastLiterals() (limitedOutput / notLimited) : encodes [anchor, iend) into op.
+    /// Returns the number of bytes written, or <see cref="Overflow"/> if dst is too small.
+    /// </summary>
+    private static nint EncodeLastLiterals(ref byte anchor, ref byte op, ref byte iend, bool limit, ref byte oend)
     {
-        nuint lastRunSize = (nuint)(iend - anchor);
-        nuint llAdd = (lastRunSize + 255 - RUN_MASK) / 255;
-        nuint totalSize = 1 + llAdd + lastRunSize;
-        if (limit && ((nuint)(oend - op) < totalSize)) return true;
-        ip = anchor + lastRunSize;
-
-        if (lastRunSize >= RUN_MASK)
+        nint lastRunSize = Diff(ref iend, ref anchor);
+        nint llAdd = (lastRunSize + 255 - (nint)RUN_MASK) / 255;
+        nint totalSize = 1 + llAdd + lastRunSize;
+        if (limit && (Diff(ref oend, ref op) < totalSize))
         {
-            nuint accumulator = lastRunSize - RUN_MASK;
-            *op++ = (byte)(RUN_MASK << ML_BITS);
-            for (; accumulator >= 255; accumulator -= 255) *op++ = 255;
-            *op++ = (byte)accumulator;
+            return Overflow;
+        }
+
+        ref byte o = ref op;
+        if (lastRunSize >= (nint)RUN_MASK)
+        {
+            nint accumulator = lastRunSize - (nint)RUN_MASK;
+            o = (byte)(RUN_MASK << ML_BITS);
+            o = ref Add(ref o, 1);
+            for (; accumulator >= 255; accumulator -= 255)
+            {
+                o = 255;
+                o = ref Add(ref o, 1);
+            }
+            o = (byte)accumulator;
+            o = ref Add(ref o, 1);
         }
         else
         {
-            *op++ = (byte)(lastRunSize << ML_BITS);
+            o = (byte)(lastRunSize << ML_BITS);
+            o = ref Add(ref o, 1);
         }
-        Buffer.MemoryCopy(anchor, op, lastRunSize, lastRunSize);
-        op += lastRunSize;
-        return false;
+        Move(ref o, ref anchor, lastRunSize);
+        o = ref Add(ref o, lastRunSize);
+        return Diff(ref o, ref op);
     }
 
     // ---------------------------------------------------------------- lz4mid (level 2)
 
     /// <summary>LZ4MID_countMatch() : no extDict in single-shot mode.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint MidCountMatch(byte* ip, uint ipIndex, uint pos, byte* matchlimit, byte* prefixPtr, uint prefixIdx)
+    private static uint MidCountMatch(ref byte ip, uint ipIndex, uint pos, ref byte matchlimit, ref byte prefixPtr, uint prefixIdx)
     {
-        if (ipIndex - pos > LZ4_DISTANCE_MAX) return 0;
+        if (ipIndex - pos > LZ4_DISTANCE_MAX)
+        {
+            return 0;
+        }
+
         if (pos >= prefixIdx)
         {
-            byte* matchPtr = prefixPtr + (pos - prefixIdx);
-            return Count(ip, matchPtr, matchlimit);
+            return Count(ref ip, ref Add(ref prefixPtr, pos - prefixIdx), ref matchlimit);
         }
         return 0;   // pos >= dictIdx impossible : dictIdx == prefixIdx
     }
 
-    private static int MidCompress(ref Ctx ctx, byte* src, byte* dst, int srcSize, int maxOutputSize, bool limit)
+    private static int MidCompress(ref Ctx ctx, ref byte src, ref byte dst, int srcSize, int maxOutputSize, bool limit)
     {
         uint* hash4Table = ctx.HashTable;
         uint* hash8Table = hash4Table + MID_HASHTABLESIZE;
-        byte* ip = src;
-        byte* anchor = ip;
-        byte* iend = ip + srcSize;
-        byte* mflimit;
-        byte* matchlimit;
-        byte* ilimit;
-        byte* op = dst;
-        byte* oend = op + maxOutputSize;
+        ref byte ip = ref src;
+        ref byte anchor = ref ip;
+        ref byte iend = ref Add(ref src, srcSize);
+        ref byte matchlimit = ref src;   // set after the size check
+        nint mflimit = 0;                // position of iend - MFLIMIT (a skip can jump beyond the input)
+        ref byte op = ref dst;
+        ref byte oend = ref Add(ref dst, maxOutputSize);
 
-        byte* prefixPtr = ctx.PrefixStart;
+        ref byte prefixPtr = ref src;
         uint prefixIdx = ctx.DictLimit;
         uint ilimitIdx;
+        nint written;
 
-        if (srcSize < LZ4_minLength) goto _lz4mid_last_literals;
-        mflimit = iend - MFLIMIT;
-        matchlimit = iend - LASTLITERALS;
-        ilimit = iend - MID_HASHSIZE;
-        ilimitIdx = (uint)(ilimit - prefixPtr) + prefixIdx;
+        if (srcSize < LZ4_minLength)
+        {
+            goto _lz4mid_last_literals;
+        }
+
+        mflimit = srcSize - MFLIMIT;
+        matchlimit = ref Subtract(ref iend, LASTLITERALS);
+        ilimitIdx = (uint)(srcSize - MID_HASHSIZE) + prefixIdx;
 
         // main loop
-        while (ip <= mflimit)
+        while (Diff(ref ip, ref src) <= mflimit)
         {
-            uint ipIndex = (uint)(ip - prefixPtr) + prefixIdx;
+            uint ipIndex = (uint)Diff(ref ip, ref prefixPtr) + prefixIdx;
             uint matchLength;
             uint matchDistance;
             // search long match
             {
-                uint h8 = MidHash8Ptr(ip);
+                uint h8 = MidHash8Ptr(ref ip);
                 uint pos8 = hash8Table[h8];
                 hash8Table[h8] = ipIndex;
-                matchLength = MidCountMatch(ip, ipIndex, pos8, matchlimit, prefixPtr, prefixIdx);
+                matchLength = MidCountMatch(ref ip, ipIndex, pos8, ref matchlimit, ref prefixPtr, prefixIdx);
                 matchDistance = ipIndex - pos8;
             }
             // search short match
             if (matchLength < MINMATCH)
             {
-                uint h4 = MidHash4Ptr(ip);
+                uint h4 = MidHash4Ptr(ref ip);
                 uint pos4 = hash4Table[h4];
                 hash4Table[h4] = ipIndex;
-                matchLength = MidCountMatch(ip, ipIndex, pos4, matchlimit, prefixPtr, prefixIdx);
+                matchLength = MidCountMatch(ref ip, ipIndex, pos4, ref matchlimit, ref prefixPtr, prefixIdx);
                 matchDistance = ipIndex - pos4;
             }
             if (matchLength >= MINMATCH)
             {
-                if ((matchLength < 8) && (ip < mflimit))
+                if ((matchLength < 8) && (Diff(ref ip, ref src) < mflimit))
                 {
                     // short match : check ip+1 for longer, except ip itself
-                    uint h8 = MidHash8Ptr(ip + 1);
+                    uint h8 = MidHash8Ptr(ref Add(ref ip, 1));
                     uint pos8 = hash8Table[h8];
-                    uint ml2 = MidCountMatch(ip + 1, ipIndex + 1, pos8, matchlimit, prefixPtr, prefixIdx);
+                    uint ml2 = MidCountMatch(ref Add(ref ip, 1), ipIndex + 1, pos8, ref matchlimit, ref prefixPtr, prefixIdx);
                     if ((ml2 > matchLength) && (pos8 != ipIndex))
                     {
                         hash8Table[h8] = ipIndex + 1;
-                        ip++;
+                        ip = ref Add(ref ip, 1);
                         matchLength = ml2;
                         matchDistance = ipIndex + 1 - pos8;
                     }
                 }
                 goto _lz4mid_encode_sequence;
             }
-            // no match found
-            ip += 1 + ((ip - anchor) >> 9);   // skip faster over incompressible data
+            // no match found : skip faster over incompressible data (the loop ends if ip goes beyond mflimit)
+            {
+                nint step = 1 + (Diff(ref ip, ref anchor) >> 9);
+                if (Diff(ref ip, ref src) + step > mflimit)
+                {
+                    break;
+                }
+
+                ip = ref Add(ref ip, step);
+            }
             continue;
 
         _lz4mid_encode_sequence:
             // catch back
-            while (((ip > anchor) & ((uint)(ip - prefixPtr) > matchDistance)) && (ip[-1] == ip[-(int)matchDistance - 1]))
+            while ((Gt(ref ip, ref anchor) & ((uint)Diff(ref ip, ref prefixPtr) > matchDistance))
+                   && (Subtract(ref ip, 1) == Subtract(ref ip, (nint)matchDistance + 1)))
             {
-                ip--; matchLength++;
+                ip = ref Subtract(ref ip, 1);
+                matchLength++;
             }
 
             // fill table with beginning of match
             {
-                uint startMatchIdx = (uint)(ip - prefixPtr) + prefixIdx;
-                hash8Table[MidHash8Ptr(ip + 1)] = startMatchIdx + 1;
-                hash8Table[MidHash8Ptr(ip + 2)] = startMatchIdx + 2;
-                hash4Table[MidHash4Ptr(ip + 1)] = startMatchIdx + 1;
+                uint startMatchIdx = (uint)Diff(ref ip, ref prefixPtr) + prefixIdx;
+                hash8Table[MidHash8Ptr(ref Add(ref ip, 1))] = startMatchIdx + 1;
+                hash8Table[MidHash8Ptr(ref Add(ref ip, 2))] = startMatchIdx + 2;
+                hash4Table[MidHash4Ptr(ref Add(ref ip, 1))] = startMatchIdx + 1;
             }
 
             // encode
-            if (EncodeSequence(ref ip, ref op, ref anchor, (int)matchLength, (int)matchDistance, limit, oend))
+            written = EncodeSequence(ref ip, ref anchor, ref op, (int)matchLength, (int)matchDistance, limit, ref oend);
+            if (written == Overflow)
+            {
                 return 0;   // compression failed
+            }
+
+            op = ref Add(ref op, written);
+            ip = ref Add(ref ip, (int)matchLength);
+            anchor = ref ip;
 
             // fill table with end of match
             {
-                uint endMatchIdx = (uint)(ip - prefixPtr) + prefixIdx;
+                uint endMatchIdx = (uint)Diff(ref ip, ref prefixPtr) + prefixIdx;
                 uint pos_m2 = endMatchIdx - 2;
                 if (pos_m2 < ilimitIdx)
                 {
-                    if (ip - prefixPtr > 5)
+                    if (Diff(ref ip, ref prefixPtr) > 5)
                     {
-                        hash8Table[MidHash8Ptr(ip - 5)] = endMatchIdx - 5;
+                        hash8Table[MidHash8Ptr(ref Subtract(ref ip, 5))] = endMatchIdx - 5;
                     }
-                    hash8Table[MidHash8Ptr(ip - 3)] = endMatchIdx - 3;
-                    hash8Table[MidHash8Ptr(ip - 2)] = endMatchIdx - 2;
-                    hash4Table[MidHash4Ptr(ip - 2)] = endMatchIdx - 2;
-                    hash4Table[MidHash4Ptr(ip - 1)] = endMatchIdx - 1;
+                    hash8Table[MidHash8Ptr(ref Subtract(ref ip, 3))] = endMatchIdx - 3;
+                    hash8Table[MidHash8Ptr(ref Subtract(ref ip, 2))] = endMatchIdx - 2;
+                    hash4Table[MidHash4Ptr(ref Subtract(ref ip, 2))] = endMatchIdx - 2;
+                    hash4Table[MidHash4Ptr(ref Subtract(ref ip, 1))] = endMatchIdx - 1;
                 }
             }
         }
 
     _lz4mid_last_literals:
-        if (EncodeLastLiterals(ref ip, ref op, ref anchor, iend, limit, oend))
+        written = EncodeLastLiterals(ref anchor, ref op, ref iend, limit, ref oend);
+        if (written == Overflow)
+        {
             return 0;   // not enough space in dst
-        return (int)(op - dst);
+        }
+
+        return (int)(Diff(ref op, ref dst) + written);
     }
 
     // ---------------------------------------------------------------- HC search
 
     /// <summary>LZ4HC_Insert() : update chains up to ip (excluded).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Insert(ref Ctx hc4, byte* ip)
+    private static void Insert(ref Ctx hc4, ref byte prefixPtr, ref byte ip)
     {
         ushort* chainTable = hc4.ChainTable;
         uint* hashTable = hc4.HashTable;
-        byte* prefixPtr = hc4.PrefixStart;
         uint prefixIdx = hc4.DictLimit;
-        uint target = (uint)(ip - prefixPtr) + prefixIdx;
+        uint target = (uint)Diff(ref ip, ref prefixPtr) + prefixIdx;
         uint idx = hc4.NextToUpdate;
 
         while (idx < target)
         {
-            uint h = HashPtr(prefixPtr + idx - prefixIdx);
+            uint h = HashPtr(ref Add(ref prefixPtr, idx - prefixIdx));
             uint delta = idx - hashTable[h];
-            if (delta > LZ4_DISTANCE_MAX) delta = LZ4_DISTANCE_MAX;
+            if (delta > LZ4_DISTANCE_MAX)
+            {
+                delta = LZ4_DISTANCE_MAX;
+            }
+
             chainTable[(ushort)idx] = (ushort)delta;
             hashTable[h] = idx;
             idx++;
@@ -410,13 +507,13 @@ internal static unsafe class LZ4HC
 
     /// <summary>LZ4HC_countBack() : negative value, nb of common bytes before ip/match.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CountBack(byte* ip, byte* match, byte* iMin, byte* mMin)
+    private static int CountBack(ref byte ip, ref byte match, ref byte iMin, ref byte mMin)
     {
         int back = 0;
-        int min = (int)Math.Max(iMin - ip, mMin - match);
+        int min = (int)Math.Max(Diff(ref iMin, ref ip), Diff(ref mMin, ref match));
         while ((back - min) > 3)
         {
-            uint v = Read32(ip + back - 4) ^ Read32(match + back - 4);
+            uint v = Read32(ref Add(ref ip, back - 4)) ^ Read32(ref Add(ref match, back - 4));
             if (v != 0)
             {
                 return back - (int)((uint)BitOperations.LeadingZeroCount(v) >> 3);
@@ -424,52 +521,70 @@ internal static unsafe class LZ4HC
             back -= 4;
         }
         // check remainder if any
-        while ((back > min) && (ip[back - 1] == match[back - 1]))
+        while ((back > min) && (Add(ref ip, back - 1) == Add(ref match, back - 1)))
+        {
             back--;
+        }
+
         return back;
     }
 
     /// <summary>LZ4HC_countPattern() : pattern32 must be a sample of repetitive pattern of length 1, 2 or 4.</summary>
-    private static uint CountPattern(byte* ip, byte* iEnd, uint pattern32)
+    private static uint CountPattern(ref byte ip, ref byte iEnd, uint pattern32)
     {
-        byte* iStart = ip;
+        nint pos = 0;
+        nint end = Diff(ref iEnd, ref ip);
         ulong pattern = pattern32 + ((ulong)pattern32 << 32);
 
-        while (ip < iEnd - 7)
+        while (pos < end - 7)
         {
-            ulong diff = Read64(ip) ^ pattern;
-            if (diff == 0) { ip += 8; continue; }
-            ip += NbCommonBytes(diff);
-            return (uint)(ip - iStart);
+            ulong diff = Read64(ref Add(ref ip, pos)) ^ pattern;
+            if (diff == 0)
+            {
+                pos += 8;
+                continue;
+            }
+            return (uint)(pos + (nint)NbCommonBytes(diff));
         }
 
         ulong patternByte = pattern;
-        while ((ip < iEnd) && (*ip == (byte)patternByte))
+        while ((pos < end) && (Add(ref ip, pos) == (byte)patternByte))
         {
-            ip++; patternByte >>= 8;
+            pos++;
+            patternByte >>= 8;
         }
-        return (uint)(ip - iStart);
+        return (uint)pos;
     }
 
     /// <summary>LZ4HC_reverseCountPattern()</summary>
-    private static uint ReverseCountPattern(byte* ip, byte* iLow, uint pattern)
+    private static uint ReverseCountPattern(ref byte ip, ref byte iLow, uint pattern)
     {
-        byte* iStart = ip;
+        nint back = 0;
+        nint avail = Diff(ref ip, ref iLow);
 
-        while (ip >= iLow + 4)
+        while (avail - back >= 4)
         {
-            if (Read32(ip - 4) != pattern) break;
-            ip -= 4;
+            if (Read32(ref Subtract(ref ip, back + 4)) != pattern)
+            {
+                break;
+            }
+
+            back += 4;
         }
         {
-            byte* bytePtr = (byte*)&pattern + 3;   // little endian
-            while (ip > iLow)
+            int byteIdx = 3;   // bytes of pattern, in memory order (little endian), compared backwards
+            while (avail - back > 0)
             {
-                if (ip[-1] != *bytePtr) break;
-                ip--; bytePtr--;
+                if (Subtract(ref ip, back + 1) != (byte)(pattern >> (8 * byteIdx)))
+                {
+                    break;
+                }
+
+                back++;
+                byteIdx--;
             }
         }
-        return (uint)(iStart - ip);
+        return (uint)back;
     }
 
     /// <summary>LZ4HC_protectDictEnd() : true if the match index is not within the last 3 bytes of the dictionary.</summary>
@@ -501,48 +616,54 @@ internal static unsafe class LZ4HC
 
     /// <summary>LZ4HC_patternSegment() : prefix only (no extDict in single-shot mode).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool PatternSegment(ref Ctx hc4, uint candidateIdx, uint pattern, byte* iHighLimit, uint lowestMatchIndex,
-        out nuint forward, out nuint back)
+    private static bool PatternSegment(ref Ctx hc4, ref byte prefixPtr, uint candidateIdx, uint pattern, ref byte iHighLimit,
+        uint lowestMatchIndex, out nuint forward, out nuint back)
     {
-        byte* prefixPtr = hc4.PrefixStart;
         uint prefixIdx = hc4.DictLimit;
-        byte* matchPtr = prefixPtr + (candidateIdx - prefixIdx);
-        if (Read32(matchPtr) != pattern) { forward = 0; back = 0; return false; }
+        ref byte matchPtr = ref Add(ref prefixPtr, candidateIdx - prefixIdx);
+        if (Read32(ref matchPtr) != pattern)
+        {
+            forward = 0;
+            back = 0;
+            return false;
+        }
 
-        forward = CountPattern(matchPtr + sizeof(uint), iHighLimit, pattern) + sizeof(uint);
-        back = ReverseCountPattern(matchPtr, prefixPtr, pattern);
+        forward = CountPattern(ref Add(ref matchPtr, sizeof(uint)), ref iHighLimit, pattern) + sizeof(uint);
+        back = ReverseCountPattern(ref matchPtr, ref prefixPtr, pattern);
         // don't go below lowestMatchIndex
         back = candidateIdx - Math.Max(candidateIdx - (uint)back, lowestMatchIndex);
         return true;
     }
 
-    private enum Repeat { Untested, Not, Confirmed }
+    private enum Repeat
+    {
+        Untested, Not, Confirmed
+    }
 
     /// <summary>LZ4HC_InsertAndGetWiderMatch() : noDictCtx.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Match InsertAndGetWiderMatch(ref Ctx hc4, byte* ip, byte* iLowLimit, byte* iHighLimit, int longest,
-        int maxNbAttempts, bool patternAnalysis, bool chainSwap, bool favorDecSpeed)
+    private static Match InsertAndGetWiderMatch(ref Ctx hc4, ref byte prefixPtr, ref byte ip, ref byte iLowLimit, ref byte iHighLimit,
+        int longest, int maxNbAttempts, bool patternAnalysis, bool chainSwap, bool favorDecSpeed)
     {
         ushort* chainTable = hc4.ChainTable;
         uint* hashTable = hc4.HashTable;
-        byte* prefixPtr = hc4.PrefixStart;
         uint prefixIdx = hc4.DictLimit;
-        uint ipIndex = (uint)(ip - prefixPtr) + prefixIdx;
+        uint ipIndex = (uint)Diff(ref ip, ref prefixPtr) + prefixIdx;
         bool withinStartDistance = hc4.LowLimit + (LZ4_DISTANCE_MAX + 1) > ipIndex;
         uint lowestMatchIndex = withinStartDistance ? hc4.LowLimit : ipIndex - LZ4_DISTANCE_MAX;
-        int lookBackLength = (int)(ip - iLowLimit);
-        int maxLength = (int)(iHighLimit - iLowLimit);   // no match can be longer
+        int lookBackLength = (int)Diff(ref ip, ref iLowLimit);
+        int maxLength = (int)Diff(ref iHighLimit, ref iLowLimit);   // no match can be longer
         int nbAttempts = maxNbAttempts;
         uint matchChainPos = 0;
-        uint pattern = Read32(ip);
+        uint pattern = Read32(ref ip);
         uint matchIndex;
         Repeat repeat = Repeat.Untested;
         nuint srcPatternLength = 0;
         int offset = 0, sBack = 0;
 
         // First Match
-        Insert(ref hc4, ip);
-        matchIndex = hashTable[HashPtr(ip)];
+        Insert(ref hc4, ref prefixPtr, ref ip);
+        matchIndex = hashTable[HashPtr(ref ip)];
 
         while ((matchIndex >= lowestMatchIndex) && (nbAttempts > 0) && (longest < maxLength))
         {
@@ -555,13 +676,14 @@ internal static unsafe class LZ4HC
             else
             {
                 // within current Prefix (matchIndex >= lowestMatchIndex >= prefixIdx : no extDict)
-                byte* matchPtr = prefixPtr + (matchIndex - prefixIdx);
-                if (Read16(iLowLimit + longest - 1) == Read16(matchPtr - lookBackLength + longest - 1))
+                ref byte matchPtr = ref Add(ref prefixPtr, matchIndex - prefixIdx);
+                // LZ4_read16(iLowLimit + longest - 1) == LZ4_read16(matchPtr - lookBackLength + longest - 1)
+                if (Read16(ref Add(ref iLowLimit, longest - 1)) == Read16(ref Add(ref matchPtr, longest - 1 - lookBackLength)))
                 {
-                    if (Read32(matchPtr) == pattern)
+                    if (Read32(ref matchPtr) == pattern)
                     {
-                        int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, prefixPtr) : 0;
-                        matchLength = MINMATCH + (int)Count(ip + MINMATCH, matchPtr + MINMATCH, iHighLimit);
+                        int back = lookBackLength != 0 ? CountBack(ref ip, ref matchPtr, ref iLowLimit, ref prefixPtr) : 0;
+                        matchLength = MINMATCH + (int)Count(ref Add(ref ip, MINMATCH), ref Add(ref matchPtr, MINMATCH), ref iHighLimit);
                         matchLength -= back;
                         if (matchLength > longest)
                         {
@@ -579,7 +701,11 @@ internal static unsafe class LZ4HC
                 uint distanceToNextMatch = SparsestChain(chainTable, matchIndex, longest, ref matchChainPos);
                 if (distanceToNextMatch > 1)
                 {
-                    if (distanceToNextMatch > matchIndex) break;   // avoid overflow
+                    if (distanceToNextMatch > matchIndex)
+                    {
+                        break;   // avoid overflow
+                    }
+
                     matchIndex -= distanceToNextMatch;
                     continue;
                 }
@@ -596,7 +722,7 @@ internal static unsafe class LZ4HC
                         if ((((pattern & 0xFFFF) == (pattern >> 16)) & ((pattern & 0xFF) == (pattern >> 24))))
                         {
                             repeat = Repeat.Confirmed;
-                            srcPatternLength = CountPattern(ip + sizeof(uint), iHighLimit, pattern) + sizeof(uint);
+                            srcPatternLength = CountPattern(ref Add(ref ip, sizeof(uint)), ref iHighLimit, pattern) + sizeof(uint);
                         }
                         else
                         {
@@ -605,7 +731,7 @@ internal static unsafe class LZ4HC
                     }
                     if ((repeat == Repeat.Confirmed) && (matchCandidateIdx >= lowestMatchIndex)
                         && ProtectDictEnd(prefixIdx, matchCandidateIdx)
-                        && PatternSegment(ref hc4, matchCandidateIdx, pattern, iHighLimit, lowestMatchIndex,
+                        && PatternSegment(ref hc4, ref prefixPtr, matchCandidateIdx, pattern, ref iHighLimit, lowestMatchIndex,
                                           out nuint forwardPatternLength, out nuint backLength))
                     {
                         nuint currentSegmentLength = backLength + forwardPatternLength;
@@ -626,13 +752,21 @@ internal static unsafe class LZ4HC
                             nuint maxML = Math.Min(currentSegmentLength, srcPatternLength);
                             if ((nuint)longest < maxML)
                             {
-                                if ((ulong)(ip - prefixPtr) + prefixIdx - matchIndex > LZ4_DISTANCE_MAX) break;
+                                if ((ulong)Diff(ref ip, ref prefixPtr) + prefixIdx - matchIndex > LZ4_DISTANCE_MAX)
+                                {
+                                    break;
+                                }
+
                                 longest = (int)maxML;
                                 offset = (int)(ipIndex - matchIndex);
                             }
                             {
                                 uint distToNextPattern = chainTable[(ushort)matchIndex];
-                                if (distToNextPattern > matchIndex) break;   // avoid overflow
+                                if (distToNextPattern > matchIndex)
+                                {
+                                    break;   // avoid overflow
+                                }
+
                                 matchIndex -= distToNextPattern;
                             }
                         }
@@ -654,47 +788,57 @@ internal static unsafe class LZ4HC
 
     // ---------------------------------------------------------------- hash chain (levels 3-9)
 
-    private static int CompressHashChain(ref Ctx ctx, byte* src, byte* dst, int inputSize, int maxOutputSize,
+    private static int CompressHashChain(ref Ctx ctx, ref byte src, ref byte dst, int inputSize, int maxOutputSize,
         int maxNbAttempts, bool limit)
     {
         bool patternAnalysis = maxNbAttempts > 128;   // levels 9+
 
-        byte* ip = src;
-        byte* anchor = ip;
-        byte* iend = ip + inputSize;
-        byte* mflimit;
-        byte* matchlimit;
+        ref byte ip = ref src;
+        ref byte anchor = ref ip;
+        ref byte iend = ref Add(ref src, inputSize);
+        ref byte mflimit = ref src;      // set after the size check : would precede a small input
+        ref byte matchlimit = ref src;
 
-        byte* op = dst;
-        byte* oend = op + maxOutputSize;
+        ref byte op = ref dst;
+        ref byte oend = ref Add(ref dst, maxOutputSize);
 
-        byte* start0;
-        byte* start2 = null;
-        byte* start3 = null;
-        Match m0, m1 = default, m2, m3;
+        ref byte start0 = ref src;
+        ref byte start2 = ref src;
+        ref byte start3 = ref src;
+        Match m0 = default, m1, m2, m3;
         Match nomatch = default;
+        nint written;
 
-        if (inputSize < LZ4_minLength) goto _last_literals;
-        mflimit = iend - MFLIMIT;
-        matchlimit = iend - LASTLITERALS;
+        if (inputSize < LZ4_minLength)
+        {
+            goto _last_literals;
+        }
+
+        mflimit = ref Subtract(ref iend, MFLIMIT);
+        matchlimit = ref Subtract(ref iend, LASTLITERALS);
 
         // Main Loop
-        while (ip <= mflimit)
+        while (Le(ref ip, ref mflimit))
         {
-            m1 = InsertAndGetWiderMatch(ref ctx, ip, ip, matchlimit, MINMATCH - 1, maxNbAttempts, patternAnalysis, false, false);
-            if (m1.Len < MINMATCH) { ip++; continue; }
+            m1 = InsertAndGetWiderMatch(ref ctx, ref src, ref ip, ref ip, ref matchlimit, MINMATCH - 1, maxNbAttempts, patternAnalysis, false, false);
+            if (m1.Len < MINMATCH)
+            {
+                ip = ref Add(ref ip, 1);
+                continue;
+            }
 
             // saved, in case we would skip too much
-            start0 = ip; m0 = m1;
+            start0 = ref ip;
+            m0 = m1;
 
         _Search2:
             // m1 (at ip) is the next match to encode, m0 (at start0 <= ip) its fallback.
-            if (ip + m1.Len <= mflimit)
+            if (m1.Len <= Diff(ref mflimit, ref ip))   // ip + m1.len <= mflimit
             {
-                start2 = ip + m1.Len - 2;
-                m2 = InsertAndGetWiderMatch(ref ctx, start2, ip + 0, matchlimit, m1.Len,
+                start2 = ref Add(ref ip, m1.Len - 2);
+                m2 = InsertAndGetWiderMatch(ref ctx, ref src, ref start2, ref ip, ref matchlimit, m1.Len,
                                             maxNbAttempts, patternAnalysis, false, false);
-                start2 += m2.Back;
+                start2 = ref Add(ref start2, m2.Back);
             }
             else
             {
@@ -704,21 +848,29 @@ internal static unsafe class LZ4HC
             if (m2.Len <= m1.Len)
             {
                 // No better match => encode m1 immediately
-                if (EncodeSequence(ref ip, ref op, ref anchor, m1.Len, m1.Off, limit, oend))
+                written = EncodeSequence(ref ip, ref anchor, ref op, m1.Len, m1.Off, limit, ref oend);
+                if (written == Overflow)
+                {
                     return 0;
+                }
+
+                op = ref Add(ref op, written);
+                ip = ref Add(ref ip, m1.Len);
+                anchor = ref ip;
                 continue;
             }
 
-            if ((start0 < ip) && (start2 < ip + m0.Len))
+            if (Lt(ref start0, ref ip) && (Diff(ref start2, ref ip) < m0.Len))   // start2 < ip + m0.len
             {
                 // m1 was skipped at least once, and m2 starts early enough : restore m0
-                ip = start0; m1 = m0;
+                ip = ref start0;
+                m1 = m0;
             }
 
-            if ((start2 - ip) < 3)
+            if (Diff(ref start2, ref ip) < 3)
             {
                 // m1 too short before m2 : removed
-                ip = start2;
+                ip = ref start2;
                 m1 = m2;
                 goto _Search2;
             }
@@ -727,91 +879,125 @@ internal static unsafe class LZ4HC
             while (true)
             {
                 // m1 will be cut where m2 starts, but keeps up to OPTIMAL_ML bytes
-                if ((start2 - ip) < OPTIMAL_ML)
+                if (Diff(ref start2, ref ip) < OPTIMAL_ML)
                 {
-                    int gap = (int)(start2 - ip);
+                    int gap = (int)Diff(ref start2, ref ip);
                     int newML = Math.Min(m1.Len, OPTIMAL_ML);
                     if (newML > gap + m2.Len - MINMATCH)
+                    {
                         newML = gap + m2.Len - MINMATCH;
+                    }
+
                     if (newML > gap)
                     {
                         // shift m2
-                        start2 += newML - gap;
+                        start2 = ref Add(ref start2, newML - gap);
                         m2.Len -= newML - gap;
                     }
                 }
 
-                if (start2 + m2.Len <= mflimit)
+                if (m2.Len <= Diff(ref mflimit, ref start2))   // start2 + m2.len <= mflimit
                 {
-                    start3 = start2 + m2.Len - 3;
-                    m3 = InsertAndGetWiderMatch(ref ctx, start3, start2, matchlimit, m2.Len,
+                    start3 = ref Add(ref start2, m2.Len - 3);
+                    m3 = InsertAndGetWiderMatch(ref ctx, ref src, ref start3, ref start2, ref matchlimit, m2.Len,
                                                 maxNbAttempts, patternAnalysis, false, false);
-                    start3 += m3.Back;
+                    start3 = ref Add(ref start3, m3.Back);
                 }
                 else
                 {
                     m3 = nomatch;
                 }
 
-                if ((m3.Len > m2.Len) && (start3 < ip + m1.Len + 3))
+                if ((m3.Len > m2.Len) && (Diff(ref start3, ref ip) < m1.Len + 3))   // start3 < ip + m1.len + 3
                 {
                     // not enough room for m2 between m1 and m3
-                    if (start3 >= (ip + m1.Len))
+                    if (Diff(ref start3, ref ip) >= m1.Len)   // start3 >= ip + m1.len
                     {
                         // m3 starts after m1 : encode m1, then m3 becomes m1, and m2 becomes the fallback m0
-                        if (start2 < ip + m1.Len)
+                        if (Diff(ref start2, ref ip) < m1.Len)   // start2 < ip + m1.len
                         {
-                            int correction = (int)(ip + m1.Len - start2);
-                            start2 += correction;
+                            int correction = m1.Len - (int)Diff(ref start2, ref ip);
+                            start2 = ref Add(ref start2, correction);
                             m2.Len -= correction;
                             if (m2.Len < MINMATCH)
                             {
-                                start2 = start3;
+                                start2 = ref start3;
                                 m2 = m3;
                             }
                         }
 
-                        if (EncodeSequence(ref ip, ref op, ref anchor, m1.Len, m1.Off, limit, oend))
+                        written = EncodeSequence(ref ip, ref anchor, ref op, m1.Len, m1.Off, limit, ref oend);
+                        if (written == Overflow)
+                        {
                             return 0;
-                        ip = start3;
+                        }
+
+                        op = ref Add(ref op, written);
+                        ip = ref Add(ref ip, m1.Len);
+                        anchor = ref ip;
+                        ip = ref start3;
                         m1 = m3;
 
-                        start0 = start2;
+                        start0 = ref start2;
                         m0 = m2;
                         goto _Search2;
                     }
 
                     // m3 starts within m1 : m3 replaces m2
-                    start2 = start3;
+                    start2 = ref start3;
                     m2 = m3;
                     continue;
                 }
 
                 // encode m1, cut where m2 starts
-                if (start2 < ip + m1.Len) m1.Len = (int)(start2 - ip);
-                if (EncodeSequence(ref ip, ref op, ref anchor, m1.Len, m1.Off, limit, oend))
+                if (Diff(ref start2, ref ip) < m1.Len)
+                {
+                    m1.Len = (int)Diff(ref start2, ref ip);
+                }
+
+                written = EncodeSequence(ref ip, ref anchor, ref op, m1.Len, m1.Off, limit, ref oend);
+                if (written == Overflow)
+                {
                     return 0;
+                }
+
+                op = ref Add(ref op, written);
+                ip = ref Add(ref ip, m1.Len);
+                anchor = ref ip;
 
                 // m2 becomes m1
-                ip = start2; m1 = m2;
+                ip = ref start2;
+                m1 = m2;
 
                 if (m3.Len <= m1.Len)
                 {
                     // No better match => encode m1 (former m2)
-                    if (EncodeSequence(ref ip, ref op, ref anchor, m1.Len, m1.Off, limit, oend))
+                    written = EncodeSequence(ref ip, ref anchor, ref op, m1.Len, m1.Off, limit, ref oend);
+                    if (written == Overflow)
+                    {
                         return 0;
+                    }
+
+                    op = ref Add(ref op, written);
+                    ip = ref Add(ref ip, m1.Len);
+                    anchor = ref ip;
                     break;
                 }
 
                 // m3 becomes m2
-                start2 = start3; m2 = m3;
+                start2 = ref start3;
+                m2 = m3;
             }
         }
 
     _last_literals:
-        if (EncodeLastLiterals(ref ip, ref op, ref anchor, iend, limit, oend))
+        written = EncodeLastLiterals(ref anchor, ref op, ref iend, limit, ref oend);
+        if (written == Overflow)
+        {
             return 0;
-        return (int)(op - dst);
+        }
+
+        return (int)(Diff(ref op, ref dst) + written);
     }
 
     // ---------------------------------------------------------------- optimal parser (levels 10-12)
@@ -821,7 +1007,10 @@ internal static unsafe class LZ4HC
     {
         int price = litlen;
         if (litlen >= (int)RUN_MASK)
+        {
             price += 1 + ((litlen - (int)RUN_MASK) / 255);
+        }
+
         return price * PRICE_SCALE;
     }
 
@@ -830,7 +1019,10 @@ internal static unsafe class LZ4HC
     {
         int price = 1 + 2;   // token + 16-bit offset
         if (mlen >= (int)(ML_MASK + MINMATCH))
+        {
             price += 1 + ((mlen - (int)(ML_MASK + MINMATCH)) / 255);
+        }
+
         return price * PRICE_SCALE + LiteralsPrice(litlen);
     }
 
@@ -838,18 +1030,29 @@ internal static unsafe class LZ4HC
     private static int PricedLitlen(int llen)
     {
         const int reduceFrom = (int)RUN_MASK + 255;
-        if (llen < reduceFrom) return llen;
+        if (llen < reduceFrom)
+        {
+            return llen;
+        }
+
         return reduceFrom + ((llen - (int)RUN_MASK) % 255);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Match FindLongestMatch(ref Ctx ctx, byte* ip, byte* iHighLimit, int nbSearches, bool favorDecSpeed)
+    private static Match FindLongestMatch(ref Ctx ctx, ref byte prefixPtr, ref byte ip, ref byte iHighLimit, int nbSearches, bool favorDecSpeed)
     {
-        Match md = InsertAndGetWiderMatch(ref ctx, ip, ip, iHighLimit, MINMATCH - 1, nbSearches, true, true, favorDecSpeed);
-        if (md.Len < MINMATCH) return default;
+        Match md = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref ip, ref ip, ref iHighLimit, MINMATCH - 1, nbSearches, true, true, favorDecSpeed);
+        if (md.Len < MINMATCH)
+        {
+            return default;
+        }
+
         if (favorDecSpeed)
         {
-            if ((md.Len > 18) & (md.Len <= 36)) md.Len = 18;   // favor dec.speed (shortcut)
+            if ((md.Len > 18) & (md.Len <= 36))
+            {
+                md.Len = 18;   // favor dec.speed (shortcut)
+            }
         }
         return md;
     }
@@ -894,43 +1097,58 @@ internal static unsafe class LZ4HC
                 || price <= opt[pos].Price - fds)
             {
                 SetMatch(opt, pos, ml, match.Off, price);
-                if ((ml == match.Len) && (lastPos < pos)) lastPos = pos;
+                if ((ml == match.Len) && (lastPos < pos))
+                {
+                    lastPos = pos;
+                }
             }
         }
 
         // complete following positions with literals
         for (int addLit = 1; addLit <= TRAILING_LITERALS; addLit++)
+        {
             SetLiteral(opt, lastPos + addLit, addLit, opt[lastPos].Price + LiteralsPrice(addLit));
+        }
+
         return lastPos;
     }
 
-    private static int CompressOptimal(ref Ctx ctx, byte* source, byte* dst, int inputSize, int dstCapacity,
+    private static int CompressOptimal(ref Ctx ctx, ref byte source, ref byte dst, int inputSize, int dstCapacity,
         int nbSearches, int nbSearchesSeq, int targetLength, bool limit, bool favorDecSpeed)
     {
         Optimal* opt = ctx.Opt;
-        byte* ip = source;
-        byte* anchor = ip;
-        byte* iend = ip + inputSize;
-        byte* mflimit;
-        byte* matchlimit;
-        byte* op = dst;
-        byte* oend = op + dstCapacity;
+        ref byte ip = ref source;
+        ref byte anchor = ref ip;
+        ref byte iend = ref Add(ref source, inputSize);
+        ref byte mflimit = ref source;      // set after the size check
+        ref byte matchlimit = ref source;
+        ref byte op = ref dst;
+        ref byte oend = ref Add(ref dst, dstCapacity);
         int sufficientLen = Math.Min(targetLength, LZ4_OPT_NUM - 1);
+        nint written;
 
-        if (inputSize < LZ4_minLength) goto _last_literals;
-        mflimit = iend - MFLIMIT;
-        matchlimit = iend - LASTLITERALS;
+        if (inputSize < LZ4_minLength)
+        {
+            goto _last_literals;
+        }
+
+        mflimit = ref Subtract(ref iend, MFLIMIT);
+        matchlimit = ref Subtract(ref iend, LASTLITERALS);
 
         // Main Loop
-        while (ip <= mflimit)
+        while (Le(ref ip, ref mflimit))
         {
-            int llen = PricedLitlen((int)(ip - anchor));
+            int llen = PricedLitlen((int)Diff(ref ip, ref anchor));
             int cur, lastPos;
             int lastSeqPos;   // position of the last sequence to encode
             Match lastSeq;
 
-            Match firstMatch = FindLongestMatch(ref ctx, ip, matchlimit, nbSearches, favorDecSpeed);
-            if (firstMatch.Len == 0) { ip++; continue; }
+            Match firstMatch = FindLongestMatch(ref ctx, ref source, ref ip, ref matchlimit, nbSearches, favorDecSpeed);
+            if (firstMatch.Len == 0)
+            {
+                ip = ref Add(ref ip, 1);
+                continue;
+            }
 
             if (firstMatch.Len > sufficientLen)
             {
@@ -942,28 +1160,43 @@ internal static unsafe class LZ4HC
 
             // set prices for first positions (literals)
             for (int rPos = 0; rPos < MINMATCH; rPos++)
+            {
                 SetLiteral(opt, rPos, llen + rPos, LiteralsPrice(llen + rPos));
+            }
+
             lastPos = AddMatch(opt, 0, firstMatch, 0, favorDecSpeed);
 
             // check further positions
             for (cur = 1; cur < lastPos; cur++)
             {
-                byte* curPtr = ip + cur;
                 Match newMatch;
                 int nbS = nbSearches;
 
-                if (curPtr > mflimit) break;
+                if (cur > Diff(ref mflimit, ref ip))
+                {
+                    break;   // curPtr > mflimit
+                }
                 // not useful to search here if next position has same (or lower) cost
-                if (opt[cur + 1].Price <= opt[cur].Price) continue;
+                if (opt[cur + 1].Price <= opt[cur].Price)
+                {
+                    continue;
+                }
                 // favorDecSpeed : a match starting here might save some sequences : worth a cheaper search, if close to lastPos
                 if (favorDecSpeed && (opt[cur + 1].Price < opt[cur].Price + PRICE_SCALE))
                 {
-                    if (lastPos - cur > SEQ_SEARCH_DIST) continue;
+                    if (lastPos - cur > SEQ_SEARCH_DIST)
+                    {
+                        continue;
+                    }
+
                     nbS = nbSearchesSeq;
                 }
 
-                newMatch = FindLongestMatch(ref ctx, curPtr, matchlimit, nbS, favorDecSpeed);
-                if (newMatch.Len == 0) continue;
+                newMatch = FindLongestMatch(ref ctx, ref source, ref Add(ref ip, cur), ref matchlimit, nbS, favorDecSpeed);
+                if (newMatch.Len == 0)
+                {
+                    continue;
+                }
 
                 if ((newMatch.Len > sufficientLen)
                     || (newMatch.Len + cur >= LZ4_OPT_NUM))
@@ -1009,17 +1242,33 @@ internal static unsafe class LZ4HC
                 {
                     int ml = opt[rPos].Mlen;
                     int offset = opt[rPos].Off;
-                    if (ml == 1) { ip++; rPos++; continue; }   // literal
+                    if (ml == 1)
+                    {
+                        ip = ref Add(ref ip, 1);
+                        rPos++;
+                        continue;
+                    }   // literal
                     rPos += ml;
-                    if (EncodeSequence(ref ip, ref op, ref anchor, ml, offset, limit, oend))
+                    written = EncodeSequence(ref ip, ref anchor, ref op, ml, offset, limit, ref oend);
+                    if (written == Overflow)
+                    {
                         return 0;   // compression failed
+                    }
+
+                    op = ref Add(ref op, written);
+                    ip = ref Add(ref ip, ml);
+                    anchor = ref ip;
                 }
             }
         }
 
     _last_literals:
-        if (EncodeLastLiterals(ref ip, ref op, ref anchor, iend, limit, oend))
+        written = EncodeLastLiterals(ref anchor, ref op, ref iend, limit, ref oend);
+        if (written == Overflow)
+        {
             return 0;
-        return (int)(op - dst);
+        }
+
+        return (int)(Diff(ref op, ref dst) + written);
     }
 }
