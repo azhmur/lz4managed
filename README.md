@@ -118,7 +118,7 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 | `lz4managed/Internal/LZ4FrameEncoder.cs` | port of `LZ4F_compressFrame()` (frame header, blocks, footer) ; block encoder shared with the encoder stream |
 | `lz4managed/LZ4FrameEncoderStream.cs`, `LZ4FrameDecoderStream.cs` | frame streams |
 | `lz4managed/Internal/LZ4FrameDecoder.cs` | frame decoder, with the checks of `LZ4F_decompress()` |
-| `lz4managed/Internal/XxHash32.cs` | XXH32 (`xxhash.c`), for the frame checksums |
+| `System.IO.Hashing.XxHash32` | standard XXH32 implementation for frame checksums |
 | `native/build-native.cmd` | builds `native/bin/lz4native.dll` (MSVC x64, `/O2 /GL /arch:AVX2`; override with `LZ4_ARCH`, e.g. `AVX512`) from the submodule |
 | `shared/` | P/Invoke bindings to the native library, test data generators |
 | `lz4managed.Tests/` | validation of the managed port against the native implementation (xunit) |

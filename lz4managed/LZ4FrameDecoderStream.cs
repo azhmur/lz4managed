@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.IO.Hashing;
 using System.Runtime.InteropServices;
 using LZ4Managed.Internal;
 using static LZ4Managed.Internal.LZ4FrameEncoder;
@@ -28,7 +29,7 @@ public sealed class LZ4FrameDecoderStream : Stream
     private LZ4FrameDecoder.Header _header;
     private int _maxBlockSize;
     private ulong _remaining;          // content size not decoded yet (frames with a content size)
-    private XxHash32.State _contentHash;
+    private XxHash32 _contentHash = new();
 
     // compressed block, and decoded data : _output[0.._readPos) history of linked blocks, [_readPos.._outputEnd) not read yet
     private byte[] _block = [];
@@ -346,7 +347,7 @@ public sealed class LZ4FrameDecoderStream : Stream
         _inFrame = true;
         _maxBlockSize = GetBlockSize(_header.BlockSizeId);
         _remaining = _header.ContentSize;
-        _contentHash = XxHash32.State.Create();
+        _contentHash = new();
         int blockCapacity = _maxBlockSize + BlockChecksumSize;
         if (_block.Length < blockCapacity)
         {
@@ -421,7 +422,7 @@ public sealed class LZ4FrameDecoderStream : Stream
 
         if (_header.ContentChecksum)
         {
-            _contentHash.Update(_output.AsSpan(pos, decoded));
+            _contentHash.Append(_output.AsSpan(pos, decoded));
         }
 
         _readPos = pos;
@@ -430,7 +431,7 @@ public sealed class LZ4FrameDecoderStream : Stream
 
     private static void CheckBlockChecksum(ReadOnlySpan<byte> data, ReadOnlySpan<byte> checksum)
     {
-        if (XxHash32.Hash(data) != BinaryPrimitives.ReadUInt32LittleEndian(checksum))
+        if (XxHash32.HashToUInt32(data, 0) != BinaryPrimitives.ReadUInt32LittleEndian(checksum))
         {
             throw new InvalidDataException("LZ4 frame block checksum mismatch.");
         }
@@ -450,7 +451,7 @@ public sealed class LZ4FrameDecoderStream : Stream
         if (_header.ContentChecksum)
         {
             await ReadExactly(reader, _small.AsMemory(0, 4)).ConfigureAwait(false);
-            if (BinaryPrimitives.ReadUInt32LittleEndian(_small) != _contentHash.Digest())
+            if (BinaryPrimitives.ReadUInt32LittleEndian(_small) != _contentHash.GetCurrentHashAsUInt32())
             {
                 throw new InvalidDataException("LZ4 frame content checksum mismatch.");
             }

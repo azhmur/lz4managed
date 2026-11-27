@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Hashing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -161,7 +162,7 @@ internal static unsafe class LZ4FrameEncoder
             return 0;
         }
 
-        return pos + WriteFooter(dst.Slice(pos), in prefs, prefs.ContentChecksum ? XxHash32.Hash(src) : 0);
+        return pos + WriteFooter(dst.Slice(pos), in prefs, prefs.ContentChecksum ? XxHash32.HashToUInt32(src, 0) : 0);
     }
 
     /// <summary>Magic number, FLG, BD, optional content size and dictionary ID, header checksum : returns the header size.</summary>
@@ -195,7 +196,7 @@ internal static unsafe class LZ4FrameEncoder
         }
 
         // Header CRC Byte
-        dst[pos] = (byte)(XxHash32.Hash(dst.Slice(headerStart, pos - headerStart)) >> 8);
+        dst[pos] = (byte)(XxHash32.HashToUInt32(dst.Slice(headerStart, pos - headerStart), 0) >> 8);
         return pos + 1;
     }
 
@@ -336,7 +337,7 @@ internal static unsafe class LZ4FrameEncoder
 
             if (_blockChecksum)
             {
-                uint crc32 = XxHash32.Hash(dst.Slice(BlockHeaderSize, cSize));   // checksum of compressed data
+                uint crc32 = XxHash32.HashToUInt32(dst.Slice(BlockHeaderSize, cSize), 0);   // checksum of compressed data
                 BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(BlockHeaderSize + cSize), crc32);
             }
 

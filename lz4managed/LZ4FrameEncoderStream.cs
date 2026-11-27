@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.IO.Hashing;
 using LZ4Managed.Internal;
 
 namespace LZ4Managed;
@@ -32,7 +33,7 @@ public sealed class LZ4FrameEncoderStream : Stream
     private long _windowPos;
     private long _blockStart;
     private long _totalIn;
-    private XxHash32.State _contentHash = XxHash32.State.Create();
+    private readonly XxHash32 _contentHash = new();
 
     // frame state, once the header is written (more than one block)
     private bool _headerWritten;
@@ -232,7 +233,7 @@ public sealed class LZ4FrameEncoderStream : Stream
         _totalIn += n;
         if (_options.ContentChecksum)
         {
-            _contentHash.Update(data.Slice(0, n));
+            _contentHash.Append(data.Slice(0, n));
         }
 
         return n;
@@ -328,6 +329,6 @@ public sealed class LZ4FrameEncoderStream : Stream
         }
 
         int size = PendingSize > 0 ? CompressPendingBlock(out _) : 0;
-        return size + LZ4FrameEncoder.WriteFooter(_outBuffer.AsSpan(size), in _prefs, _contentHash.Digest());
+        return size + LZ4FrameEncoder.WriteFooter(_outBuffer.AsSpan(size), in _prefs, _contentHash.GetCurrentHashAsUInt32());
     }
 }

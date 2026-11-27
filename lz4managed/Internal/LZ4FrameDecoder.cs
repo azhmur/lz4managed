@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Hashing;
 using System.Runtime.InteropServices;
 using static LZ4Managed.Internal.LZ4FrameEncoder;
 
@@ -98,7 +99,7 @@ internal static class LZ4FrameDecoder
         }
 
         // check header
-        byte hc = (byte)(XxHash32.Hash(src.Slice(4, header.HeaderSize - 5)) >> 8);
+        byte hc = (byte)(XxHash32.HashToUInt32(src.Slice(4, header.HeaderSize - 5), 0) >> 8);
         if (hc != src[header.HeaderSize - 1])
         {
             return LZ4FrameStatus.HeaderChecksumInvalid;
@@ -203,7 +204,7 @@ internal static class LZ4FrameDecoder
 
             ReadOnlySpan<byte> block = src.Slice(ip, blockSize);
             if (header.BlockChecksum
-                && XxHash32.Hash(block) != BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(ip + blockSize)))
+                && XxHash32.HashToUInt32(block, 0) != BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(ip + blockSize)))
             {
                 return LZ4FrameStatus.BlockChecksumInvalid;
             }
@@ -266,7 +267,8 @@ internal static class LZ4FrameDecoder
                 return LZ4FrameStatus.FrameTruncated;
             }
 
-            if (BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(ip)) != XxHash32.Hash(dst.Slice(frameStart, op - frameStart)))
+            if (BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(ip))
+                != XxHash32.HashToUInt32(dst.Slice(frameStart, op - frameStart), 0))
             {
                 return LZ4FrameStatus.ContentChecksumInvalid;
             }

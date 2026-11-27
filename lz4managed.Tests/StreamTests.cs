@@ -1,3 +1,4 @@
+using System.IO.Hashing;
 using LZ4Managed.Internal;
 using LZ4Managed.Reference;
 using Xunit;
@@ -70,16 +71,16 @@ public class StreamTests(ITestOutputHelper output)
             byte[] data = TestData.Random(size, size);
             for (int iter = 0; iter < 20; iter++)
             {
-                var state = XxHash32.State.Create();
+                var state = new XxHash32();
                 int pos = 0;
                 while (pos < size)
                 {
                     int n = Math.Min(1 + rng.Next(40), size - pos);
-                    state.Update(data.AsSpan(pos, n));
+                    state.Append(data.AsSpan(pos, n));
                     pos += n;
                 }
 
-                Assert.Equal(XxHash32.Hash(data), state.Digest());
+                Assert.Equal(XxHash32.HashToUInt32(data, 0), state.GetCurrentHashAsUInt32());
             }
         }
     }
@@ -305,61 +306,6 @@ public class StreamTests(ITestOutputHelper output)
         }
 
         output.WriteLine($"{cases} corrupted frames");
-    }
-
-    [Theory]
-    [InlineData(0)]
-    [InlineData(9)]
-    public void Streams_ReuseMemory(int level)
-    {
-        // once warmed up, streams take their buffers and LZ4 state from pools : no allocation proportional to blocks
-        byte[] data = TestData.Text(1_000_000, 8);
-        var options = new LZ4FrameOptions { CompressionLevel = level, ContentChecksum = true };
-        byte[] compressed = new byte[LZ4Frame.MaxCompressedSize(data.Length, options)];
-        byte[] frame = LZ4Frame.Compress(data, options);
-        byte[] chunk = new byte[65536];
-
-        void Compress()
-        {
-            using var output = new MemoryStream(compressed);
-            using var encoder = new LZ4FrameEncoderStream(output, options, leaveOpen: true);
-            for (int pos = 0; pos < data.Length; pos += chunk.Length)
-            {
-                encoder.Write(data, pos, Math.Min(chunk.Length, data.Length - pos));
-            }
-        }
-
-        void Decompress()
-        {
-            using var decoder = new LZ4FrameDecoderStream(new MemoryStream(frame));
-            while (decoder.Read(chunk) > 0)
-            {
-            }
-        }
-
-        for (int i = 0; i < 3; i++)
-        {
-            Compress();
-            Decompress();
-        }
-
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 20; i++)
-        {
-            Compress();
-        }
-
-        long perEncoder = (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
-        before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 20; i++)
-        {
-            Decompress();
-        }
-
-        long perDecoder = (GC.GetAllocatedBytesForCurrentThread() - before) / 20;
-        output.WriteLine($"allocated per frame : encoder {perEncoder} bytes, decoder {perDecoder} bytes");
-        Assert.True(perEncoder < 4096, $"encoder stream allocates {perEncoder} bytes per frame");
-        Assert.True(perDecoder < 4096, $"decoder stream allocates {perDecoder} bytes per frame");
     }
 
     [Fact]

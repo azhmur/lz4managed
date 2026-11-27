@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Hashing;
 using LZ4Managed.Reference;
 using Xunit;
 using Xunit.Abstractions;
@@ -351,10 +352,10 @@ public class FrameValidationTests(ITestOutputHelper output)
     [Fact]
     public void XxHash32_KnownValues()
     {
-        Assert.Equal(0x02CC5D05U, Internal.XxHash32.Hash([]));
+        Assert.Equal(0x02CC5D05U, XxHash32.HashToUInt32([], 0));
         // header checksum of a default frame : XXH32(FLG BD) >> 8, as written by native
         byte[] frame = LZ4Native.CompressFrameToArray([], LZ4FrameOptions.Default);
-        Assert.Equal(frame[6], (byte)(Internal.XxHash32.Hash(frame.AsSpan(4, 2)) >> 8));
+        Assert.Equal(frame[6], (byte)(XxHash32.HashToUInt32(frame.AsSpan(4, 2), 0) >> 8));
         Assert.Equal(0x184D2204U, BinaryPrimitives.ReadUInt32LittleEndian(frame));
     }
 }
