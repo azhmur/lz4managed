@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using static LZ4Managed.Internal.Mem;
 using static System.Runtime.CompilerServices.Unsafe;
 
@@ -48,11 +49,11 @@ internal static unsafe class LZ4Fast
         if (typeof(TTable) == typeof(ByU16))
         {
             // LZ4_hash4, hashLog = LZ4_HASHLOG+1
-            return (Read32(ref p) * 2654435761U) >> ((MINMATCH * 8) - (LZ4_HASHLOG + 1));
+            return (ReadUnaligned<uint>(ref p) * 2654435761U) >> ((MINMATCH * 8) - (LZ4_HASHLOG + 1));
         }
         // LZ4_hash5 (64-bit, little endian)
         const ulong prime5bytes = 889523592379UL;
-        return (uint)(((Read64(ref p) << 24) * prime5bytes) >> (64 - LZ4_HASHLOG));
+        return (uint)(((ReadUnaligned<ulong>(ref p) << 24) * prime5bytes) >> (64 - LZ4_HASHLOG));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -80,7 +81,7 @@ internal static unsafe class LZ4Fast
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Match8(ref byte p, ref byte q) => Read64(ref p) == Read64(ref q);
+    private static bool Match8(ref byte p, ref byte q) => ReadUnaligned<ulong>(ref p) == ReadUnaligned<ulong>(ref q);
 
     public static int ClampAcceleration(int acceleration)
     {
@@ -181,7 +182,7 @@ internal static unsafe class LZ4Fast
             // Find a match
             {
                 // forwardIp is tracked as a position : with a large acceleration, it can jump far beyond the input
-                nint forwardIp = Diff(ref ip, ref @base);
+                nint forwardIp = ByteOffset(ref @base, ref ip);
                 int step = 1;
                 int searchMatchNb = acceleration << LZ4_skipTrigger;
                 do
@@ -202,7 +203,7 @@ internal static unsafe class LZ4Fast
                     forwardH = HashPosition<TTable>(ref Add(ref @base, forwardIp));
                     PutIndexOnHash<TTable>(curIndex, h, hashTable);
 
-                    if (Read32(ref match) == Read32(ref ip))
+                    if (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip))
                     {
                         // byU16 with LZ4_DISTANCE_MAX == 65535 : distance can't be exceeded
                         if (!byU16 && (matchIndex + LZ4_DISTANCE_MAX < curIndex))
@@ -216,22 +217,22 @@ internal static unsafe class LZ4Fast
             }
 
             // Catch up
-            if (Gt(ref match, ref lowLimit) && (Subtract(ref ip, 1) == Subtract(ref match, 1)))
+            if (IsAddressGreaterThan(ref match, ref lowLimit) && (Subtract(ref ip, 1) == Subtract(ref match, 1)))
             {
                 do
                 {
                     ip = ref Subtract(ref ip, 1);
                     match = ref Subtract(ref match, 1);
                 }
-                while ((Gt(ref ip, ref anchor) & Gt(ref match, ref lowLimit)) && (Subtract(ref ip, 1) == Subtract(ref match, 1)));
+                while ((IsAddressGreaterThan(ref ip, ref anchor) & IsAddressGreaterThan(ref match, ref lowLimit)) && (Subtract(ref ip, 1) == Subtract(ref match, 1)));
             }
 
             // Encode Literals
             {
-                uint litLength = (uint)Diff(ref ip, ref anchor);
+                uint litLength = (uint)ByteOffset(ref anchor, ref ip);
                 token = ref op;
                 op = ref Add(ref op, 1);
-                if (limited && ((nint)litLength + (2 + 1 + LASTLITERALS) + (nint)(litLength / 255) > Diff(ref olimit, ref op)))
+                if (limited && ((nint)litLength + (2 + 1 + LASTLITERALS) + (nint)(litLength / 255) > ByteOffset(ref op, ref olimit)))
                 {
                     return 0;   // cannot compress within dst budget
                 }
@@ -260,7 +261,7 @@ internal static unsafe class LZ4Fast
 
         _next_match:
             // Encode Offset
-            Write16(ref op, (ushort)Diff(ref ip, ref match));
+            WriteUnaligned<ushort>(ref op, (ushort)ByteOffset(ref match, ref ip));
             op = ref Add(ref op, 2);
 
             // Encode MatchLength
@@ -268,7 +269,7 @@ internal static unsafe class LZ4Fast
                 uint matchCode = Count(ref Add(ref ip, MINMATCH), ref Add(ref match, MINMATCH), ref matchlimit);
                 ip = ref Add(ref ip, (nint)matchCode + MINMATCH);
 
-                if (limited && ((1 + LASTLITERALS) + (nint)((matchCode + 240) / 255) > Diff(ref olimit, ref op)))
+                if (limited && ((1 + LASTLITERALS) + (nint)((matchCode + 240) / 255) > ByteOffset(ref op, ref olimit)))
                 {
                     return 0;
                 }
@@ -277,11 +278,11 @@ internal static unsafe class LZ4Fast
                 {
                     token += (byte)ML_MASK;
                     matchCode -= ML_MASK;
-                    Write32(ref op, 0xFFFFFFFF);
+                    WriteUnaligned<uint>(ref op, 0xFFFFFFFF);
                     while (matchCode >= 4 * 255)
                     {
                         op = ref Add(ref op, 4);
-                        Write32(ref op, 0xFFFFFFFF);
+                        WriteUnaligned<uint>(ref op, 0xFFFFFFFF);
                         matchCode -= 4 * 255;
                     }
                     op = ref Add(ref op, matchCode / 255);
@@ -297,7 +298,7 @@ internal static unsafe class LZ4Fast
             anchor = ref ip;
 
             // Test end of chunk
-            if (Diff(ref ip, ref @base) >= mflimitPlusOne)
+            if (ByteOffset(ref @base, ref ip) >= mflimitPlusOne)
             {
                 break;
             }
@@ -306,7 +307,7 @@ internal static unsafe class LZ4Fast
             // First, the position after the previous occurrence of ip-1, if it matches 8+ bytes.
             {
                 uint h = HashPosition<TTable>(ref ip);
-                uint curIndex = (uint)Diff(ref ip, ref @base);
+                uint curIndex = (uint)ByteOffset(ref @base, ref ip);
                 uint hPrev = HashPosition<TTable>(ref Subtract(ref ip, 1));
                 uint prevIndex = GetIndexOnHash<TTable>(hPrev, hashTable);
                 uint matchIndex;
@@ -326,7 +327,7 @@ internal static unsafe class LZ4Fast
                 match = ref Add(ref @base, matchIndex);
                 PutIndexOnHash<TTable>(curIndex, h, hashTable);
                 if ((byU16 || (matchIndex + LZ4_DISTANCE_MAX >= curIndex))
-                    && (Read32(ref match) == Read32(ref ip)))
+                    && (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip)))
                 {
                     token = ref op;
                     op = ref Add(ref op, 1);
@@ -343,8 +344,8 @@ internal static unsafe class LZ4Fast
     _last_literals:
         // Encode Last Literals
         {
-            nint lastRun = Diff(ref iend, ref anchor);
-            if (limited && (lastRun + 1 + ((lastRun + 255 - (nint)RUN_MASK) / 255) > Diff(ref olimit, ref op)))
+            nint lastRun = ByteOffset(ref anchor, ref iend);
+            if (limited && (lastRun + 1 + ((lastRun + 255 - (nint)RUN_MASK) / 255) > ByteOffset(ref op, ref olimit)))
             {
                 return 0;
             }
@@ -367,10 +368,10 @@ internal static unsafe class LZ4Fast
                 op = (byte)(lastRun << ML_BITS);
                 op = ref Add(ref op, 1);
             }
-            Move(ref op, ref anchor, lastRun);
+            MemoryMarshal.CreateReadOnlySpan(ref anchor, (int)lastRun).CopyTo(MemoryMarshal.CreateSpan(ref op, (int)lastRun));
             op = ref Add(ref op, lastRun);
         }
 
-        return (int)Diff(ref op, ref dest);
+        return (int)ByteOffset(ref dest, ref op);
     }
 }

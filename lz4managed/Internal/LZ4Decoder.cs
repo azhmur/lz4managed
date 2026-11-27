@@ -1,4 +1,6 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using static LZ4Managed.Internal.Mem;
 using static System.Runtime.CompilerServices.Unsafe;
 
@@ -64,25 +66,25 @@ internal static class LZ4Decoder
     {
         if (offset < 8)
         {
-            Write32(ref dstPtr, 0);
+            WriteUnaligned<uint>(ref dstPtr, 0);
             dstPtr = srcPtr;
             Add(ref dstPtr, 1) = Add(ref srcPtr, 1);
             Add(ref dstPtr, 2) = Add(ref srcPtr, 2);
             Add(ref dstPtr, 3) = Add(ref srcPtr, 3);
             srcPtr = ref Add(ref srcPtr, Inc32Table[(int)offset]);
-            Write32(ref Add(ref dstPtr, 4), Read32(ref srcPtr));
+            WriteUnaligned<uint>(ref Add(ref dstPtr, 4), ReadUnaligned<uint>(ref srcPtr));
             srcPtr = ref Subtract(ref srcPtr, Dec64Table[(int)offset]);
         }
         else
         {
-            Copy8(ref dstPtr, ref srcPtr);
+            WriteUnaligned(ref dstPtr, ReadUnaligned<ulong>(ref srcPtr));
             srcPtr = ref Add(ref srcPtr, 8);
         }
         dstPtr = ref Add(ref dstPtr, 8);
 
         // srcPtr is now at least 8 bytes behind dstPtr
-        Copy8(ref dstPtr, ref srcPtr);
-        if (Diff(ref dstEnd, ref dstPtr) > 8)
+        WriteUnaligned(ref dstPtr, ReadUnaligned<ulong>(ref srcPtr));
+        if (ByteOffset(ref dstPtr, ref dstEnd) > 8)
         {
             WildCopy8(ref Add(ref dstPtr, 8), ref Add(ref srcPtr, 8), ref dstEnd);
         }
@@ -99,21 +101,21 @@ internal static class LZ4Decoder
                 v = 0x0101010101010101UL * srcPtr;
                 break;
             case 2:
-                v = 0x0001000100010001UL * Read16(ref srcPtr);
+                v = 0x0001000100010001UL * ReadUnaligned<ushort>(ref srcPtr);
                 break;
             case 4:
-                v = 0x0000000100000001UL * Read32(ref srcPtr);
+                v = 0x0000000100000001UL * ReadUnaligned<uint>(ref srcPtr);
                 break;
             default:
                 MemcpyUsingOffsetBase(ref dstPtr, ref srcPtr, ref dstEnd, offset);
                 return;
         }
 
-        Write64(ref dstPtr, v);
+        WriteUnaligned<ulong>(ref dstPtr, v);
         dstPtr = ref Add(ref dstPtr, 8);
-        while (Lt(ref dstPtr, ref dstEnd))
+        while (IsAddressLessThan(ref dstPtr, ref dstEnd))
         {
-            Write64(ref dstPtr, v);
+            WriteUnaligned<ulong>(ref dstPtr, v);
             dstPtr = ref Add(ref dstPtr, 8);
         }
     }
@@ -130,10 +132,10 @@ internal static class LZ4Decoder
             InitBlockUnaligned(ref op, 0, (uint)length);
             return;
         }
-        nint distance = Diff(ref op, ref match);
+        nint distance = ByteOffset(ref match, ref op);
         while (length > distance)
         {
-            nint available = Diff(ref op, ref match);
+            nint available = ByteOffset(ref match, ref op);
             CopyBlockUnaligned(ref op, ref match, (uint)available);
             op = ref Add(ref op, available);
             length -= available;
@@ -142,7 +144,7 @@ internal static class LZ4Decoder
                 match = ref Add(ref match, available);
             }
 
-            distance = Diff(ref op, ref match);
+            distance = ByteOffset(ref match, ref op);
         }
         CopyBlockUnaligned(ref op, ref match, (uint)length);
     }
@@ -200,7 +202,7 @@ internal static class LZ4Decoder
             ll = (nint)(token >> ML_BITS);
 
             // too close to input end : the safe loop restarts this sequence
-            if (Diff(ref iend, ref ip) < 16 + 1)
+            if (ByteOffset(ref ip, ref iend) < 16 + 1)
             {
                 ip = ref Subtract(ref ip, 1);
                 break;
@@ -210,7 +212,7 @@ internal static class LZ4Decoder
             if (ll == RUN_MASK)
             {
                 ref byte tokenPos = ref Subtract(ref ip, 1);
-                addl = ReadVariableLength(ref ip, Diff(ref iend, ref ip) - (nint)RUN_MASK, out consumed);
+                addl = ReadVariableLength(ref ip, ByteOffset(ref ip, ref iend) - (nint)RUN_MASK, out consumed);
                 if (addl == RvlError)
                 {
                     goto _output_error;
@@ -220,7 +222,7 @@ internal static class LZ4Decoder
                 ll += addl;
 
                 // copy literals, unless too close to the end for a wild copy (cpy > oend-64 || ip+ll > iend-64)
-                if ((ll > Diff(ref oend, ref op) - 64) || (ll > Diff(ref iend, ref ip) - 64))
+                if ((ll > ByteOffset(ref op, ref oend) - 64) || (ll > ByteOffset(ref ip, ref iend) - 64))
                 {
                     ip = ref tokenPos;
                     break;
@@ -231,13 +233,13 @@ internal static class LZ4Decoder
             }
             else
             {
-                Copy16(ref op, ref ip);
+                Vector128.LoadUnsafe(ref ip).StoreUnsafe(ref op);
                 ip = ref Add(ref ip, ll);
                 op = ref Add(ref op, ll);
             }
 
             // get offset
-            offset = Read16(ref ip);
+            offset = ReadUnaligned<ushort>(ref ip);
             ip = ref Add(ref ip, 2);
 
             // get matchlength
@@ -245,7 +247,7 @@ internal static class LZ4Decoder
 
             if (ml == ML_MASK)
             {
-                addl = ReadVariableLength(ref ip, Diff(ref iend, ref ip) - (1 + LASTLITERALS), out consumed);
+                addl = ReadVariableLength(ref ip, ByteOffset(ref ip, ref iend) - (1 + LASTLITERALS), out consumed);
                 if (addl == RvlError)
                 {
                     goto _output_error;
@@ -257,24 +259,24 @@ internal static class LZ4Decoder
             ml += MINMATCH;
 
             // op + ml >= oend - FASTLOOP_SAFE_DISTANCE
-            if (ml >= Diff(ref oend, ref op) - FASTLOOP_SAFE_DISTANCE)
+            if (ml >= ByteOffset(ref op, ref oend) - FASTLOOP_SAFE_DISTANCE)
             {
                 goto _safe_match_copy;
             }
 
             // match length from token only (<= 18), no overlap, within prefix : copy 18 bytes
-            if (((token & ML_MASK) != ML_MASK) && (offset >= 8) && (offset <= Diff(ref op, ref lowPrefix)))
+            if (((token & ML_MASK) != ML_MASK) && (offset >= 8) && (offset <= ByteOffset(ref lowPrefix, ref op)))
             {
                 match = ref Subtract(ref op, offset);
-                Copy8(ref op, ref match);
-                Copy8(ref Add(ref op, 8), ref Add(ref match, 8));
-                Write16(ref Add(ref op, 16), Read16(ref Add(ref match, 16)));
+                WriteUnaligned(ref op, ReadUnaligned<ulong>(ref match));
+                WriteUnaligned(ref Add(ref op, 8), ReadUnaligned<ulong>(ref Add(ref match, 8)));
+                WriteUnaligned<ushort>(ref Add(ref op, 16), ReadUnaligned<ushort>(ref Add(ref match, 16)));
                 op = ref Add(ref op, ml);
                 continue;
             }
 
             // checkOffset : match + dictSize(0) < lowPrefix
-            if (offset > Diff(ref op, ref lowPrefix))
+            if (offset > ByteOffset(ref lowPrefix, ref op))
             {
                 goto _offset_error;
             }
@@ -307,24 +309,24 @@ internal static class LZ4Decoder
         ll = (nint)(token >> ML_BITS);
 
         // shortcut : ip < shortiend (iend - 16) && op <= shortoend (oend - 32)
-        if ((ll != RUN_MASK) && ((Diff(ref iend, ref ip) > 14 + 2) & (Diff(ref oend, ref op) >= 14 + 18)))
+        if ((ll != RUN_MASK) && ((ByteOffset(ref ip, ref iend) > 14 + 2) & (ByteOffset(ref op, ref oend) >= 14 + 18)))
         {
             // Copy the literals
-            Copy16(ref op, ref ip);
+            Vector128.LoadUnsafe(ref ip).StoreUnsafe(ref op);
             op = ref Add(ref op, ll);
             ip = ref Add(ref ip, ll);
 
-            offset = Read16(ref ip);
+            offset = ReadUnaligned<ushort>(ref ip);
             ip = ref Add(ref ip, 2);
             ml = (nint)(token & ML_MASK);
 
             // Do not deal with overlapping matches.
-            if ((ml != ML_MASK) && (offset >= 8) && (offset <= Diff(ref op, ref lowPrefix)))
+            if ((ml != ML_MASK) && (offset >= 8) && (offset <= ByteOffset(ref lowPrefix, ref op)))
             {
                 match = ref Subtract(ref op, offset);
-                Copy8(ref op, ref match);
-                Copy8(ref Add(ref op, 8), ref Add(ref match, 8));
-                Write16(ref Add(ref op, 16), Read16(ref Add(ref match, 16)));
+                WriteUnaligned(ref op, ReadUnaligned<ulong>(ref match));
+                WriteUnaligned(ref Add(ref op, 8), ReadUnaligned<ulong>(ref Add(ref match, 8)));
+                WriteUnaligned<ushort>(ref Add(ref op, 16), ReadUnaligned<ushort>(ref Add(ref match, 16)));
                 op = ref Add(ref op, ml + MINMATCH);
                 goto _safe_decode;
             }
@@ -335,7 +337,7 @@ internal static class LZ4Decoder
             // decode literal length
             if (ll == RUN_MASK)
             {
-                addl = ReadVariableLength(ref ip, Diff(ref iend, ref ip) - (nint)RUN_MASK, out consumed);
+                addl = ReadVariableLength(ref ip, ByteOffset(ref ip, ref iend) - (nint)RUN_MASK, out consumed);
                 if (addl == RvlError)
                 {
                     goto _output_error;
@@ -346,8 +348,8 @@ internal static class LZ4Decoder
             }
 
             // copy literals : (cpy > oend-MFLIMIT) || (ip+ll > iend-(2+1+LASTLITERALS))
-            nint iRem = Diff(ref iend, ref ip);
-            nint oRem = Diff(ref oend, ref op);
+            nint iRem = ByteOffset(ref ip, ref iend);
+            nint oRem = ByteOffset(ref op, ref oend);
             if ((ll > oRem - MFLIMIT) || (ll > iRem - (2 + 1 + LASTLITERALS)))
             {
                 // close to input or output end : these must be the last literals of the block
@@ -360,7 +362,7 @@ internal static class LZ4Decoder
 
                     goto _output_error;
                 }
-                Move(ref op, ref ip, ll);   // memmove : supports in-place decompression
+                MemoryMarshal.CreateReadOnlySpan(ref ip, (int)ll).CopyTo(MemoryMarshal.CreateSpan(ref op, (int)ll));   // memmove : supports in-place decompression
                 op = ref Add(ref op, ll);
                 goto _end;
             }
@@ -369,7 +371,7 @@ internal static class LZ4Decoder
             op = ref Add(ref op, ll);
 
             // get offset
-            offset = Read16(ref ip);
+            offset = ReadUnaligned<ushort>(ref ip);
             ip = ref Add(ref ip, 2);
 
             // get matchlength
@@ -379,7 +381,7 @@ internal static class LZ4Decoder
         // literals copied, offset decoded, ml == match length token
         if (ml == ML_MASK)
         {
-            addl = ReadVariableLength(ref ip, Diff(ref iend, ref ip) - (1 + LASTLITERALS), out consumed);
+            addl = ReadVariableLength(ref ip, ByteOffset(ref ip, ref iend) - (1 + LASTLITERALS), out consumed);
             if (addl == RvlError)
             {
                 goto _output_error;
@@ -392,7 +394,7 @@ internal static class LZ4Decoder
 
     _safe_match_copy:
         // literals copied, match fully decoded (ml includes MINMATCH), offset not validated yet
-        if (offset > Diff(ref op, ref lowPrefix))
+        if (offset > ByteOffset(ref lowPrefix, ref op))
         {
             goto _offset_error;   // Error : offset outside buffers
         }
@@ -400,7 +402,7 @@ internal static class LZ4Decoder
         match = ref Subtract(ref op, offset);
 
         {
-            nint oRem = Diff(ref oend, ref op);
+            nint oRem = ByteOffset(ref op, ref oend);
 
             // end of block : the last LASTLITERALS bytes must be literals
             if (ml > oRem - LASTLITERALS)
@@ -426,7 +428,7 @@ internal static class LZ4Decoder
         goto _safe_decode;
 
     _end:
-        return (int)Diff(ref op, ref dst);
+        return (int)ByteOffset(ref dst, ref op);
 
     _output_error:
         return -1;
