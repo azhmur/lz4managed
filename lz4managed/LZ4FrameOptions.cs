@@ -52,11 +52,21 @@ public sealed record LZ4FrameOptions
     /// <summary>Stores the size of the decompressed content in the frame header (when the input is not empty).</summary>
     public bool ContentSize { get; init; }
 
-    /// <summary>Dictionary ID stored in the frame header (0 : none). Informational : compression doesn't use a dictionary.</summary>
+    /// <summary>
+    /// Dictionary ID stored in the frame header (0 : none), for readers to check they have the right dictionary.
+    /// Informational : the dictionary used is <see cref="Dictionary"/>.
+    /// </summary>
     public uint DictionaryId { get; init; }
 
     /// <summary>High compression levels 10 to 12 : favors decompression speed over compression ratio.</summary>
     public bool FavorDecompressionSpeed { get; init; }
+
+    /// <summary>
+    /// Dictionary the frame is compressed with (LZ4F_compressFrame_usingCDict()) : the decoder needs the same one. Its ID
+    /// isn't written by itself : set <see cref="DictionaryId"/> to let readers check they have the right dictionary.
+    /// Fast levels only (&lt; 2) for now.
+    /// </summary>
+    public LZ4Dictionary? Dictionary { get; init; }
 }
 
 /// <summary>Parameters of an LZ4 frame, read from its header (LZ4F_frameInfo_t).</summary>

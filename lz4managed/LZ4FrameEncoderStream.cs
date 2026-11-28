@@ -1,6 +1,4 @@
 using System.Buffers;
-using System.IO.Hashing;
-using LZ4Managed.Internal;
 
 namespace LZ4Managed;
 
@@ -18,29 +16,15 @@ namespace LZ4Managed;
 /// compressed differently. <see cref="Flush"/> flushes the underlying stream, but doesn't end the current block.</para>
 /// <para>With <see cref="LZ4FrameOptions.ContentSize"/>, the header holds the content size, which must be declared
 /// to the constructor ; closing the stream throws if the written size differs.</para>
+/// <para>The frame is built by an <see cref="LZ4FrameCompressor"/>, which writes into spans : use it directly for
+/// destinations other than streams.</para>
 /// </remarks>
 public sealed class LZ4FrameEncoderStream : Stream
 {
     private readonly Stream _output;
     private readonly bool _leaveOpen;
-    private readonly LZ4FrameOptions _options;
-    private readonly long _declaredSize;      // -1 : unknown
-    private readonly int _blockSize;          // requested block size (frames of more than one block)
-
-    // input window : _window[0] is at frame position _windowPos ; the block being filled starts at _blockStart
-    private byte[] _window;
-    private int _windowLength;
-    private long _windowPos;
-    private long _blockStart;
-    private long _totalIn;
-    private readonly XxHash32 _contentHash = new();
-
-    // frame state, once the header is written (more than one block)
-    private bool _headerWritten;
-    private LZ4FrameEncoder.Prefs _prefs;
-    private LZ4FrameEncoder.BlockEncoder _encoder;
-    private FrameEncoderResources? _resources;   // pinned LZ4 state, pooled
-    private byte[] _outBuffer;
+    private readonly LZ4FrameCompressor _compressor;
+    private byte[] _outBuffer = [];   // rented when the compressor first has output
     private bool _disposed;
 
     /// <summary>Creates a stream compressing into <paramref name="output"/>.</summary>
@@ -57,25 +41,9 @@ public sealed class LZ4FrameEncoderStream : Stream
             throw new ArgumentException("The output stream must be writable.", nameof(output));
         }
 
-        options ??= LZ4FrameOptions.Default;
-        if (!LZ4FrameEncoder.IsValidBlockSizeId((int)options.BlockSize))
-        {
-            throw new ArgumentException($"Invalid block size {options.BlockSize}.", nameof(options));
-        }
-
-        ArgumentOutOfRangeException.ThrowIfLessThan(contentSize, -1);
-        if (options.ContentSize && contentSize < 0)
-        {
-            throw new ArgumentException("The content size must be declared when LZ4FrameOptions.ContentSize is set.", nameof(contentSize));
-        }
-
+        _compressor = new LZ4FrameCompressor(options, contentSize);
         _output = output;
         _leaveOpen = leaveOpen;
-        _options = options;
-        _declaredSize = contentSize;
-        _blockSize = LZ4FrameEncoder.GetBlockSize((int)options.BlockSize);
-        _window = ArrayPool<byte>.Shared.Rent(_blockSize + Math.Max(_blockSize, 64 * 1024));
-        _outBuffer = [];
     }
 
     public override bool CanRead => false;
@@ -107,17 +75,16 @@ public sealed class LZ4FrameEncoderStream : Stream
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        while (!buffer.IsEmpty)
+        bool more;
+        do
         {
-            int consumed = Fill(buffer, out bool blockReady);
-            buffer = buffer.Slice(consumed);
-            if (blockReady)
+            more = Step(ref buffer, isFinal: false, out int written);
+            if (written > 0)
             {
-                // the first block allocates _outBuffer : size computed before the buffer is read
-                int size = CompressPendingBlock(out int headerSize) + headerSize;
-                _output.Write(_outBuffer, 0, size);
+                _output.Write(_outBuffer, 0, written);
             }
         }
+        while (more);
     }
 
     public override void WriteByte(byte value) => Write([value]);
@@ -131,16 +98,18 @@ public sealed class LZ4FrameEncoderStream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        while (!buffer.IsEmpty)
+        bool more;
+        do
         {
-            int consumed = Fill(buffer.Span, out bool blockReady);
-            buffer = buffer.Slice(consumed);
-            if (blockReady)
+            ReadOnlySpan<byte> span = buffer.Span;
+            more = Step(ref span, isFinal: false, out int written);
+            buffer = buffer.Slice(buffer.Length - span.Length);
+            if (written > 0)
             {
-                int size = CompressPendingBlock(out int headerSize) + headerSize;
-                await _output.WriteAsync(_outBuffer.AsMemory(0, size), cancellationToken).ConfigureAwait(false);
+                await _output.WriteAsync(_outBuffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
             }
         }
+        while (more);
     }
 
     /// <summary>Flushes the underlying stream. The block being filled is not ended (see remarks).</summary>
@@ -163,8 +132,15 @@ public sealed class LZ4FrameEncoderStream : Stream
             _disposed = true;
             try
             {
-                int size = FinishFrame();
-                _output.Write(_outBuffer, 0, size);
+                ReadOnlySpan<byte> none = default;
+                bool more;
+                do
+                {
+                    more = Step(ref none, isFinal: true, out int written);
+                    _output.Write(_outBuffer, 0, written);
+                }
+                while (more);
+
                 _output.Flush();
             }
             finally
@@ -187,8 +163,15 @@ public sealed class LZ4FrameEncoderStream : Stream
             _disposed = true;
             try
             {
-                int size = FinishFrame();
-                await _output.WriteAsync(_outBuffer.AsMemory(0, size)).ConfigureAwait(false);
+                bool more;
+                do
+                {
+                    ReadOnlySpan<byte> none = default;
+                    more = Step(ref none, isFinal: true, out int written);
+                    await _output.WriteAsync(_outBuffer.AsMemory(0, written)).ConfigureAwait(false);
+                }
+                while (more);
+
                 await _output.FlushAsync().ConfigureAwait(false);
             }
             finally
@@ -204,131 +187,36 @@ public sealed class LZ4FrameEncoderStream : Stream
         GC.SuppressFinalize(this);
     }
 
-    // ------------------------------------------------------------------ frame construction
-
-    private int PendingSize => (int)(_windowPos + _windowLength - _blockStart);
-
     /// <summary>
-    /// Appends input to the block being filled. A full block is compressed only once more input follows :
-    /// <paramref name="blockReady"/> is then set (and no input consumed), see <see cref="CompressPendingBlock"/>.
+    /// Runs the compressor on <paramref name="data"/> (advanced past what is consumed) into <see cref="_outBuffer"/>,
+    /// whose first <paramref name="written"/> bytes are then to write. Returns true if the compressor must be called
+    /// again (it has more output), after that write.
     /// </summary>
-    private int Fill(ReadOnlySpan<byte> data, out bool blockReady)
+    private bool Step(ref ReadOnlySpan<byte> data, bool isFinal, out int written)
     {
-        int pending = PendingSize;
-        if (pending == _blockSize)
+        OperationStatus status = _compressor.Compress(data, _outBuffer, out int consumed, out written, isFinal);
+        data = data.Slice(consumed);
+        if (status != OperationStatus.DestinationTooSmall)
         {
-            blockReady = true;
-            return 0;
+            return false;
         }
 
-        blockReady = false;
-        int n = Math.Min(_blockSize - pending, data.Length);
-        if (_declaredSize >= 0 && _totalIn + n > _declaredSize)
+        if (_outBuffer.Length < _compressor.OutputBound)
         {
-            throw new InvalidOperationException($"More data written than the declared content size ({_declaredSize} bytes).");
+            // first output : the buffer for the frame's blocks (a block bound), nothing written yet
+            _outBuffer = ArrayPool<byte>.Shared.Rent(_compressor.OutputBound);
         }
 
-        data.Slice(0, n).CopyTo(_window.AsSpan(_windowLength));
-        _windowLength += n;
-        _totalIn += n;
-        if (_options.ContentChecksum)
-        {
-            _contentHash.Append(data.Slice(0, n));
-        }
-
-        return n;
+        return true;
     }
 
-    /// <summary>
-    /// Compresses the pending block (full, or the last one) into <see cref="_outBuffer"/>, after the frame header
-    /// when it's the first block (<paramref name="headerSize"/>), then slides the window.
-    /// Returns the size of the block written after the header.
-    /// </summary>
-    private int CompressPendingBlock(out int headerSize)
-    {
-        headerSize = 0;
-        if (!_headerWritten)
-        {
-            // more than one block : the preferences are those of LZ4F_compressFrame() for any input larger than a block
-            _prefs = LZ4FrameEncoder.Prefs.ForOnePass(_options, _declaredSize >= 0 ? _declaredSize : _blockSize + 1L);
-            _resources = FrameEncoderResources.Rent(_prefs.CompressionLevel >= LZ4HC.CLEVEL_MIN);
-            _encoder = CreateEncoder(in _prefs, _resources.FastTable, _resources.HcWorkspace);
-
-            _outBuffer = ArrayPool<byte>.Shared.Rent(LZ4FrameEncoder.HeaderSizeMax + LZ4FrameEncoder.BlockHeaderSize
-                + _blockSize + LZ4FrameEncoder.BlockChecksumSize + LZ4FrameEncoder.BlockHeaderSize + LZ4FrameEncoder.BlockChecksumSize);
-            headerSize = LZ4FrameEncoder.WriteHeader(_outBuffer, in _prefs);
-            _headerWritten = true;
-        }
-
-        int size = PendingSize;
-        int written = _encoder.CompressBlock(ref _window[0], _windowPos, _blockStart, size, _outBuffer.AsSpan(headerSize));
-        _blockStart += size;
-
-        // slide : keep the history needed by the next block
-        long keepFrom = _encoder.HistoryStart(_blockStart);
-        int drop = (int)(keepFrom - _windowPos);
-        if (drop > 0)
-        {
-            _window.AsSpan(drop, _windowLength - drop).CopyTo(_window);
-            _windowLength -= drop;
-            _windowPos = keepFrom;
-        }
-
-        if (_windowLength + _blockSize > _window.Length)
-        {
-            byte[] larger = ArrayPool<byte>.Shared.Rent(_windowLength + _blockSize);
-            _window.AsSpan(0, _windowLength).CopyTo(larger);
-            ArrayPool<byte>.Shared.Return(_window);
-            _window = larger;
-        }
-
-        return written;
-    }
-
-    /// <summary>The block encoder of the frame, on the pinned table (pinned object heap : its address remains valid).</summary>
-    private static unsafe LZ4FrameEncoder.BlockEncoder CreateEncoder(in LZ4FrameEncoder.Prefs prefs, ulong[] fastTable, LZ4HC.Workspace? workspace)
-    {
-        fixed (ulong* table = fastTable)
-        {
-            return LZ4FrameEncoder.BlockEncoder.Create(in prefs, table, workspace);
-        }
-    }
-
-    /// <summary>Gives the buffers and the LZ4 state back to their pools (the frame is completed or abandoned).</summary>
     private void ReturnBuffers()
     {
-        ArrayPool<byte>.Shared.Return(_window);
-        _window = [];
+        _compressor.Dispose();
         if (_outBuffer.Length > 0)
         {
             ArrayPool<byte>.Shared.Return(_outBuffer);
             _outBuffer = [];
         }
-
-        if (_resources != null)
-        {
-            FrameEncoderResources.Return(_resources);
-            _resources = null;
-        }
-    }
-
-    /// <summary>Completes the frame into <see cref="_outBuffer"/> : returns the size to write.</summary>
-    private int FinishFrame()
-    {
-        if (_declaredSize >= 0 && _totalIn != _declaredSize)
-        {
-            throw new InvalidOperationException($"{_totalIn} bytes written, while the declared content size is {_declaredSize} bytes.");
-        }
-
-        if (!_headerWritten)
-        {
-            // a single block (or none) : the whole frame, compressed in one pass
-            ReadOnlySpan<byte> content = _window.AsSpan(0, _windowLength);
-            _outBuffer = ArrayPool<byte>.Shared.Rent((int)LZ4FrameEncoder.CompressFrameBound(content.Length, _options));
-            return LZ4FrameEncoder.CompressFrame(content, _outBuffer, _options);
-        }
-
-        int size = PendingSize > 0 ? CompressPendingBlock(out _) : 0;
-        return size + LZ4FrameEncoder.WriteFooter(_outBuffer.AsSpan(size), in _prefs, _contentHash.GetCurrentHashAsUInt32());
     }
 }

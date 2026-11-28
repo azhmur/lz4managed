@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Hashing;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static LZ4Managed.Internal.LZ4FrameEncoder;
 
@@ -21,6 +22,7 @@ internal enum LZ4FrameStatus
     DecompressionFailed,
     FrameSizeWrong,
     ContentChecksumInvalid,
+    ContentTooLarge,            // beyond the maximum decompressed size of the caller (not an LZ4F error)
 }
 
 /// <summary>
@@ -119,30 +121,40 @@ internal static class LZ4FrameDecoder
         return LZ4FrameStatus.Ok;
     }
 
-    /// <summary>Decodes all frames of <paramref name="src"/> into <paramref name="dst"/>.</summary>
-    public static LZ4FrameStatus Decode(ReadOnlySpan<byte> src, Span<byte> dst, out int written)
+    /// <summary>
+    /// Decodes all frames of <paramref name="src"/> into <paramref name="dst"/>, each with <paramref name="dictionary"/>
+    /// (empty : none) as history of its first block (linked blocks) or of each block (independent blocks).
+    /// </summary>
+    public static LZ4FrameStatus Decode(ReadOnlySpan<byte> src, Span<byte> dst, out int written, ReadOnlySpan<byte> dictionary = default)
     {
         var output = new SpanFrameOutput(dst);
-        LZ4FrameStatus status = DecodeAll(src, ref output);
+        LZ4FrameStatus status = DecodeAll(src, ref output, dictionary);
         written = output.Written;
         return status;
     }
 
     /// <summary>
-    /// Decodes all frames of <paramref name="src"/> into <paramref name="dst"/>. Never returns
-    /// <see cref="LZ4FrameStatus.DestinationTooSmall"/> : the writer grows as needed.
-    /// On error, the data of the frames (and of the blocks of unknown-size frames) decoded before it is committed already.
+    /// Decodes all frames of <paramref name="src"/> into <paramref name="dst"/>, at most <paramref name="maxSize"/> bytes
+    /// (<see cref="LZ4FrameStatus.ContentTooLarge"/> beyond). Never returns <see cref="LZ4FrameStatus.DestinationTooSmall"/> :
+    /// the writer grows as needed. On error, the data of the frames (and of the blocks of unknown-size frames) decoded
+    /// before it is committed already.
     /// </summary>
-    public static LZ4FrameStatus Decode(ReadOnlySpan<byte> src, IBufferWriter<byte> dst, out long written)
+    public static LZ4FrameStatus Decode(ReadOnlySpan<byte> src, IBufferWriter<byte> dst, long maxSize, out long written,
+        ReadOnlySpan<byte> dictionary = default)
     {
-        var output = new BufferWriterFrameOutput(dst);
+        var output = new BufferWriterFrameOutput(dst, maxSize);
         try
         {
-            LZ4FrameStatus status = DecodeAll(src, ref output);
+            LZ4FrameStatus status = DecodeAll(src, ref output, dictionary);
             written = output.Written;
-            // frames of known size are decoded into a span of exactly their content size : a block decoding beyond it
-            // doesn't fit, which means the content size is wrong
-            return status == LZ4FrameStatus.DestinationTooSmall ? LZ4FrameStatus.FrameSizeWrong : status;
+            if (status == LZ4FrameStatus.DestinationTooSmall)
+            {
+                // a block doesn't fit : beyond the limit, or (frames of known size, decoded into a span of exactly their
+                // content size) beyond the content size
+                status = output.LimitReached ? LZ4FrameStatus.ContentTooLarge : LZ4FrameStatus.FrameSizeWrong;
+            }
+
+            return status;
         }
         finally
         {
@@ -150,14 +162,105 @@ internal static class LZ4FrameDecoder
         }
     }
 
-    private static LZ4FrameStatus DecodeAll<TOutput>(ReadOnlySpan<byte> src, ref TOutput output)
+    /// <summary>
+    /// Finds the end of the frame (or skippable frame) at the start of <paramref name="buffer"/>, from its headers, without
+    /// decoding : <paramref name="complete"/> if buffer holds all of it (<paramref name="length"/> bytes) ; otherwise,
+    /// <paramref name="length"/> is the smallest size it can still have. <paramref name="position"/> : 0 for a new frame,
+    /// then where the walk stopped (the next block header), to resume from there once more input is buffered.
+    /// </summary>
+    [SkipLocalsInit]
+    public static LZ4FrameStatus FindFrameEnd(in ReadOnlySequence<byte> buffer, ref long position, out long length, out bool complete)
+    {
+        Span<byte> bytes = stackalloc byte[HeaderSizeMax];
+        long available = buffer.Length;
+        complete = false;
+        length = 4;
+        if (available < 4)
+        {
+            return LZ4FrameStatus.Ok;
+        }
+
+        buffer.Slice(0, 4).CopyTo(bytes);
+        uint magic = BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+        if ((magic & 0xFFFFFFF0U) == MagicSkippableStart)
+        {
+            length = 8;
+            if (available >= 8)
+            {
+                buffer.Slice(4, 4).CopyTo(bytes);
+                length = 8L + BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+                complete = available >= length;
+            }
+
+            return LZ4FrameStatus.Ok;
+        }
+
+        if (magic != MagicNumber)
+        {
+            return LZ4FrameStatus.FrameTypeUnknown;
+        }
+
+        length = HeaderSizeMin;
+        if (available < HeaderSizeMin)
+        {
+            return LZ4FrameStatus.Ok;
+        }
+
+        buffer.Slice(4, 1).CopyTo(bytes.Slice(4));
+        int headerSize = HeaderSizeMin + (((bytes[4] >> 3) & 1) != 0 ? 8 : 0) + ((bytes[4] & 1) != 0 ? 4 : 0);
+        length = headerSize;
+        if (available < headerSize)
+        {
+            return LZ4FrameStatus.Ok;
+        }
+
+        buffer.Slice(0, headerSize).CopyTo(bytes);
+        LZ4FrameStatus status = DecodeHeader(bytes.Slice(0, headerSize), out Header header);
+        if (status != LZ4FrameStatus.Ok)
+        {
+            return status;
+        }
+
+        int maxBlockSize = GetBlockSize(header.BlockSizeId);
+        int crcSize = header.BlockChecksum ? BlockChecksumSize : 0;
+        long pos = Math.Max(position, headerSize);
+        while (true)
+        {
+            length = pos + BlockHeaderSize;
+            if (available < length)
+            {
+                position = pos;
+                return LZ4FrameStatus.Ok;
+            }
+
+            buffer.Slice(pos, BlockHeaderSize).CopyTo(bytes);
+            uint blockHeader = BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+            if (blockHeader == 0)
+            {
+                position = pos;
+                length = pos + BlockHeaderSize + (header.ContentChecksum ? 4 : 0);   // endMark, content checksum
+                complete = available >= length;
+                return LZ4FrameStatus.Ok;
+            }
+
+            int blockSize = (int)(blockHeader & 0x7FFFFFFFU);
+            if (blockSize > maxBlockSize)
+            {
+                return LZ4FrameStatus.MaxBlockSizeInvalid;
+            }
+
+            pos += BlockHeaderSize + blockSize + crcSize;
+        }
+    }
+
+    private static LZ4FrameStatus DecodeAll<TOutput>(ReadOnlySpan<byte> src, ref TOutput output, ReadOnlySpan<byte> dictionary)
         where TOutput : IFrameOutput, allows ref struct
     {
         int ip = 0;
         LZ4FrameStatus status = LZ4FrameStatus.Ok;
         while (ip < src.Length && status == LZ4FrameStatus.Ok)
         {
-            status = DecodeFrame(src.Slice(ip), ref output, out int consumed);
+            status = DecodeFrame(src.Slice(ip), ref output, dictionary, out int consumed);
             ip += consumed;
         }
 
@@ -165,7 +268,8 @@ internal static class LZ4FrameDecoder
     }
 
     /// <summary>Decodes one frame (or skips one skippable frame) at the start of <paramref name="src"/>, into <paramref name="output"/>.</summary>
-    private static LZ4FrameStatus DecodeFrame<TOutput>(ReadOnlySpan<byte> src, ref TOutput output, out int consumed)
+    private static LZ4FrameStatus DecodeFrame<TOutput>(ReadOnlySpan<byte> src, ref TOutput output, ReadOnlySpan<byte> dictionary,
+        out int consumed)
         where TOutput : IFrameOutput, allows ref struct
     {
         consumed = 0;
@@ -203,7 +307,11 @@ internal static class LZ4FrameDecoder
         bool checkSize = header.ContentSize != 0;   // 0 : unknown size, as native
         ulong remaining = header.ContentSize;
         int ip = header.HeaderSize;
-        output.BeginFrame(in header, maxBlockSize, src.Length);
+        status = output.BeginFrame(in header, maxBlockSize, src.Length);
+        if (status != LZ4FrameStatus.Ok)
+        {
+            return status;
+        }
 
         while (true)
         {
@@ -258,8 +366,9 @@ internal static class LZ4FrameDecoder
             {
                 // an empty target gives a reference to its end (dst[dst.Length] : nothing is written there)
                 int capacity = Math.Min(maxBlockSize, target.Length);
+                // the dictionary precedes the frame's history (prefix) : independent blocks have none, only the dictionary
                 decoded = LZ4Decoder.DecompressSafe(ref MemoryMarshal.GetReference(block),
-                    ref MemoryMarshal.GetReference(target), blockSize, capacity, prefixSize);
+                    ref MemoryMarshal.GetReference(target), blockSize, capacity, prefixSize, dictionary);
                 if (decoded < 0)
                 {
                     // output full with input left : the block would decode beyond dst, unless dst can hold a whole block

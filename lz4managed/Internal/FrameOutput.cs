@@ -9,8 +9,11 @@ namespace LZ4Managed.Internal;
 /// </summary>
 internal interface IFrameOutput
 {
-    /// <summary>Starts a frame ; <paramref name="frameInputSize"/> : input left from the start of the frame.</summary>
-    void BeginFrame(in LZ4FrameDecoder.Header header, int maxBlockSize, int frameInputSize);
+    /// <summary>
+    /// Starts a frame ; <paramref name="frameInputSize"/> : input left from the start of the frame.
+    /// A status other than Ok refuses the frame.
+    /// </summary>
+    LZ4FrameStatus BeginFrame(in LZ4FrameDecoder.Header header, int maxBlockSize, int frameInputSize);
 
     /// <summary>
     /// Where the next block is decoded : capacity is the span length, possibly less than a block (destination too small).
@@ -38,10 +41,11 @@ internal ref struct SpanFrameOutput(Span<byte> destination) : IFrameOutput
 
     public readonly int Written => _op;
 
-    public void BeginFrame(in LZ4FrameDecoder.Header header, int maxBlockSize, int frameInputSize)
+    public LZ4FrameStatus BeginFrame(in LZ4FrameDecoder.Header header, int maxBlockSize, int frameInputSize)
     {
         _frameStart = _op;
         _independent = header.Independent;
+        return LZ4FrameStatus.Ok;
     }
 
     public readonly Span<byte> GetBlockTarget(out int prefixSize)
@@ -66,8 +70,10 @@ internal ref struct SpanFrameOutput(Span<byte> destination) : IFrameOutput
 /// <item>unknown size, independent blocks : each block decoded in place into a span of a block size, committed when decoded ;</item>
 /// <item>unknown size, linked blocks : decoded into a pooled window holding the last 64 KB as history, then copied.</item>
 /// </list>
+/// The output is limited to <paramref name="maxSize"/> bytes : a frame declaring more is refused from its header,
+/// others decode into targets clipped to the room left (a block that doesn't fit : <see cref="LimitReached"/>).
 /// </summary>
-internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer) : IFrameOutput
+internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer, long maxSize) : IFrameOutput
 {
     private const int HistorySize = 64 * 1024;
 
@@ -89,14 +95,30 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer) : IFrame
     private int _op;              // Whole : decoded size ; Window : end of the decoded data in _window
     private byte[]? _window;
 
+    private readonly long _maxSize = maxSize;
+
     public long Written { get; private set; }
 
-    public void BeginFrame(in LZ4FrameDecoder.Header header, int maxBlockSize, int frameInputSize)
+    /// <summary>
+    /// The last block target was clipped to the room left under the limit : a block that didn't fit exceeds it.
+    /// (Frames of known size are decoded into a span of exactly their size : a block that doesn't fit there means a
+    /// wrong content size instead.)
+    /// </summary>
+    public readonly bool LimitReached => _mode != Mode.Whole && _target.Length < _maxBlockSize;
+
+    private readonly long Room => _maxSize - Written;
+
+    public LZ4FrameStatus BeginFrame(in LZ4FrameDecoder.Header header, int maxBlockSize, int frameInputSize)
     {
         _independent = header.Independent;
         _checksum = header.ContentChecksum;
         _maxBlockSize = maxBlockSize;
         _op = 0;
+        _target = default;
+        if (header.ContentSize > (ulong)Room)
+        {
+            return LZ4FrameStatus.ContentTooLarge;   // refused before decoding, or allocating, anything
+        }
 
         // a block can't decode more than 255 bytes per input byte : a larger content size is wrong, so the frame is decoded
         // by blocks, which detects it without allocating that size
@@ -106,7 +128,7 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer) : IFrame
             _mode = Mode.Whole;
             int size = (int)header.ContentSize;
             _target = GetSpan(_writer, size).Slice(0, size);
-            return;
+            return LZ4FrameStatus.Ok;
         }
 
         if (_checksum)
@@ -115,14 +137,12 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer) : IFrame
             _hash.Reset();
         }
 
-        if (_independent)
-        {
-            _mode = Mode.Direct;
-            return;
-        }
-
-        _mode = Mode.Window;   // the window is rented on the first block
+        _mode = _independent ? Mode.Direct : Mode.Window;   // the window is rented on the first block
+        return LZ4FrameStatus.Ok;
     }
+
+    /// <summary>Capacity of the next block : a block size, or the room left under the limit.</summary>
+    private readonly int BlockCapacity => (int)Math.Min(_maxBlockSize, Room);
 
     public Span<byte> GetBlockTarget(out int prefixSize)
     {
@@ -133,7 +153,8 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer) : IFrame
                 return _target.Slice(_op);
             case Mode.Direct:
                 prefixSize = 0;
-                _target = GetSpan(_writer, _maxBlockSize);
+                int capacity = BlockCapacity;
+                _target = GetSpan(_writer, Math.Max(capacity, 1)).Slice(0, capacity);
                 return _target;
             default:
                 // room for several blocks after the history : it is moved back to the start only when the window is full
@@ -152,7 +173,8 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer) : IFrame
                 }
 
                 prefixSize = _op;
-                return _window.AsSpan(_op, _maxBlockSize);
+                _target = _window.AsSpan(_op, BlockCapacity);
+                return _target;
         }
     }
 

@@ -349,11 +349,137 @@ internal static unsafe partial class LZ4Native
         return buffer[..size];
     }
 
+    // ---------------------------------------------------------------- dictionaries
+
+    [LibraryImport(Lib)]
+    public static partial int LZ4_decompress_safe_usingDict(byte* src, byte* dst, int compressedSize, int dstCapacity, byte* dict, int dictSize);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_decompress_usingDict(void* dctx, byte* dst, nuint* dstSize, byte* src, nuint* srcSize,
+        byte* dict, nuint dictSize, void* options);
+
+    [LibraryImport(Lib)]
+    public static partial void* LZ4F_createCDict(byte* dict, nuint dictSize);
+
+    [LibraryImport(Lib)]
+    public static partial void LZ4F_freeCDict(void* cdict);
+
+    [LibraryImport(Lib)]
+    public static partial nuint LZ4F_compressFrame_usingCDict(void* cctx, byte* dst, nuint dstCapacity, byte* src, nuint srcSize,
+        void* cdict, LZ4F_preferences_t* preferences);
+
+    [LibraryImport(Lib)]
+    public static partial void* LZ4_createStream();
+
+    [LibraryImport(Lib)]
+    public static partial int LZ4_freeStream(void* stream);
+
+    [LibraryImport(Lib)]
+    public static partial int LZ4_loadDictSlow(void* stream, byte* dict, int dictSize);
+
+    [LibraryImport(Lib)]
+    public static partial int LZ4_compress_fast_continue(void* stream, byte* src, byte* dst, int srcSize, int dstCapacity, int acceleration);
+
+    [LibraryImport(Lib)]
+    public static partial void* LZ4_createStreamHC();
+
+    [LibraryImport(Lib)]
+    public static partial int LZ4_freeStreamHC(void* stream);
+
+    [LibraryImport(Lib)]
+    public static partial void LZ4_setCompressionLevel(void* stream, int compressionLevel);
+
+    [LibraryImport(Lib)]
+    public static partial int LZ4_loadDictHC(void* stream, byte* dict, int dictSize);
+
+    [LibraryImport(Lib)]
+    public static partial int LZ4_compress_HC_continue(void* stream, byte* src, byte* dst, int srcSize, int dstCapacity);
+
+    /// <summary>LZ4_decompress_safe_usingDict(), the dictionary in its own buffer (external dictionary mode).</summary>
+    public static int DecompressUsingDict(ReadOnlySpan<byte> src, Span<byte> dst, ReadOnlySpan<byte> dict)
+    {
+        fixed (byte* s = src)
+        fixed (byte* d = dst)
+        fixed (byte* k = dict)
+        {
+            return LZ4_decompress_safe_usingDict(s, d, src.Length, dst.Length, k, dict.Length);
+        }
+    }
+
     /// <summary>
-    /// Decodes all frames of src with LZ4F_decompress() (a new frame starts after each completed one).
+    /// LZ4F_compressFrame_usingCDict() with a CDict of <paramref name="dict"/> (LZ4F_createCDict()) : the frame, in a new array.
+    /// </summary>
+    public static byte[] CompressFrameUsingDict(ReadOnlySpan<byte> src, LZ4Managed.LZ4FrameOptions options, ReadOnlySpan<byte> dict)
+    {
+        LZ4F_preferences_t prefs = ToPreferences(options);
+        var buffer = new byte[LZ4F_compressFrameBound((nuint)src.Length, &prefs)];
+        void* cctx;
+        Check(LZ4F_createCompressionContext(&cctx, LZ4F_VERSION));
+        fixed (byte* k = dict)
+        fixed (byte* s = src)
+        fixed (byte* d = buffer)
+        {
+            void* cdict = LZ4F_createCDict(k, (nuint)dict.Length);
+            try
+            {
+                nuint size = Check(LZ4F_compressFrame_usingCDict(cctx, d, (nuint)buffer.Length, s, (nuint)src.Length, cdict, &prefs));
+                return buffer[..(int)size];
+            }
+            finally
+            {
+                LZ4F_freeCDict(cdict);
+                LZ4F_freeCompressionContext(cctx);
+            }
+        }
+    }
+
+    /// <summary>A block compressed with a dictionary : LZ4_loadDictSlow() then LZ4_compress_fast_continue().</summary>
+    public static int CompressFastUsingDict(ReadOnlySpan<byte> src, Span<byte> dst, ReadOnlySpan<byte> dict, int acceleration)
+    {
+        void* stream = LZ4_createStream();
+        try
+        {
+            fixed (byte* k = dict)
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                LZ4_loadDictSlow(stream, k, dict.Length);
+                return LZ4_compress_fast_continue(stream, s, d, src.Length, dst.Length, acceleration);
+            }
+        }
+        finally
+        {
+            LZ4_freeStream(stream);
+        }
+    }
+
+    /// <summary>A block compressed with a dictionary at an HC level : LZ4_loadDictHC() then LZ4_compress_HC_continue().</summary>
+    public static int CompressHCUsingDict(ReadOnlySpan<byte> src, Span<byte> dst, ReadOnlySpan<byte> dict, int level)
+    {
+        void* stream = LZ4_createStreamHC();
+        try
+        {
+            fixed (byte* k = dict)
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                LZ4_setCompressionLevel(stream, level);
+                LZ4_loadDictHC(stream, k, dict.Length);
+                return LZ4_compress_HC_continue(stream, s, d, src.Length, dst.Length);
+            }
+        }
+        finally
+        {
+            LZ4_freeStreamHC(stream);
+        }
+    }
+
+    /// <summary>
+    /// Decodes all frames of src with LZ4F_decompress() (a new frame starts after each completed one), each with
+    /// <paramref name="dict"/> if not empty (LZ4F_decompress_usingDict()).
     /// Returns the decoded size, or -1 with the error name : error code, or input ending within a frame, or dst too small.
     /// </summary>
-    public static int DecompressFrames(ReadOnlySpan<byte> src, Span<byte> dst, out string? error)
+    public static int DecompressFrames(ReadOnlySpan<byte> src, Span<byte> dst, out string? error, ReadOnlySpan<byte> dict = default)
     {
         void* dctx;
         error = null;
@@ -366,6 +492,7 @@ internal static unsafe partial class LZ4Native
         {
             fixed (byte* s = src)
             fixed (byte* d = dst)
+            fixed (byte* k = dict)
             {
                 int srcPos = 0;
                 int dstPos = 0;
@@ -374,7 +501,9 @@ internal static unsafe partial class LZ4Native
                 {
                     nuint dstSize = (nuint)(dst.Length - dstPos);
                     nuint srcSize = (nuint)(src.Length - srcPos);
-                    hint = LZ4F_decompress(dctx, d + dstPos, &dstSize, s + srcPos, &srcSize, null);
+                    hint = dict.IsEmpty
+                        ? LZ4F_decompress(dctx, d + dstPos, &dstSize, s + srcPos, &srcSize, null)
+                        : LZ4F_decompress_usingDict(dctx, d + dstPos, &dstSize, s + srcPos, &srcSize, k, (nuint)dict.Length, null);
                     if (LZ4F_isError(hint) != 0)
                     {
                         error = Marshal.PtrToStringAnsi((nint)LZ4F_getErrorName(hint));

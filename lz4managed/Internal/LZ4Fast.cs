@@ -189,6 +189,543 @@ internal static unsafe class LZ4Fast
         return delta;
     }
 
+    // ---------------------------------------------------------------- dictionaries
+
+    /// <summary>LZ4_DICTCTX_COPY_THRESHOLD : from this input size, an attached dictionary's table is copied (extDict mode).</summary>
+    public const int DictCtxCopyThreshold = 2 * KB;
+
+    /// <summary>LZ4_CLEAR_TABLE_THRESHOLD : from this input size, a new stream clears its table.</summary>
+    public const int ClearTableThreshold = 1 * KB;
+
+    private const int HashUnit = 8;   // HASH_UNIT : sizeof(reg_t)
+
+    /// <summary>
+    /// LZ4_loadDictSlow() on a reset stream : fills <paramref name="table"/> (zeroed, byU32) with the positions of
+    /// <paramref name="dict"/> (at most 64 KB), indexed so that it ends at currentOffset == 64 KB.
+    /// Returns the dictionary size, 0 for a dictionary smaller than 8 bytes (none : LZ4_loadDict() ignores it).
+    /// </summary>
+    public static int LoadDictSlow(uint* table, ReadOnlySpan<byte> dict)
+    {
+        const uint currentOffset = 64 * KB;
+        if (dict.Length < HashUnit)
+        {
+            return 0;
+        }
+
+        ref byte p = ref MemoryMarshal.GetReference(dict);
+        int size = dict.Length;
+        uint start = currentOffset - (uint)size;
+        for (int i = 0; i <= size - HashUnit; i += 3)
+        {
+            table[HashPosition<ByU32>(ref Add(ref p, i))] = start + (uint)i;   // overwriting : favors the end of the dictionary
+        }
+
+        // additional references (_ld_slow) : not overwriting, favors the beginning of the dictionary
+        for (int i = 0; i <= size - HashUnit; i++)
+        {
+            uint h = HashPosition<ByU32>(ref Add(ref p, i));
+            if (table[h] <= currentOffset - (64 * KB))
+            {
+                table[h] = start + (uint)i;
+            }
+        }
+
+        return size;
+    }
+
+    /// <summary>A dictionary digested for the fast levels (the fastCtx of LZ4F_CDict : LZ4_loadDictSlow()).</summary>
+    internal sealed class Digest
+    {
+        public readonly uint[] Table = GC.AllocateArray<uint>(LZ4_HASHTABLESIZE / sizeof(uint), pinned: true);
+        public readonly int Size;   // 0 : smaller than 8 bytes, ignored
+
+        public Digest(ReadOnlySpan<byte> dict)
+        {
+            fixed (uint* table = Table)
+            {
+                Size = LoadDictSlow(table, dict);
+            }
+        }
+
+        public uint* TablePtr => (uint*)AsPointer(ref MemoryMarshal.GetArrayDataReference(Table));   // pinned
+    }
+
+    private const uint DictIndex = 64 * KB;   // currentOffset of a loaded dictionary : the index where it ends
+
+    /// <summary>
+    /// Common checks of LZ4_compress_generic() (limitedOutput) : returns false with the result for an empty input or no room.
+    /// </summary>
+    private static bool Trivial(ref byte dst, int srcSize, int dstCapacity, out int result)
+    {
+        result = 0;
+        if ((uint)srcSize > (uint)LZ4Codec.MaxInputSize || dstCapacity <= 0)
+        {
+            return true;
+        }
+
+        if (srcSize == 0)
+        {
+            dst = 0;
+            result = 1;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// A block compressed with a dictionary as history : LZ4_loadDictSlow() then LZ4_compress_fast_continue().
+    /// The dictionary is external (dictSmall when smaller than 64 KB, the table possibly holding nothing before it) ;
+    /// a dictionary of less than 8 bytes is none : the stream is new (cleared table from 1 KB of input).
+    /// </summary>
+    [SkipLocalsInit]
+    public static int CompressUsingDict(ref byte src, ref byte dst, int srcSize, int dstCapacity, int acceleration,
+        Digest digest, ReadOnlySpan<byte> dict)
+    {
+        acceleration = ClampAcceleration(acceleration);
+        if (Trivial(ref dst, srcSize, dstCapacity, out int result))
+        {
+            return result;
+        }
+
+        uint* table = stackalloc uint[LZ4_HASHTABLESIZE / sizeof(uint)];
+        if (digest.Size == 0)
+        {
+            return CompressWithoutDict(table, ref src, ref dst, srcSize, dstCapacity, acceleration);
+        }
+
+        digest.Table.AsSpan().CopyTo(new Span<uint>(table, LZ4_HASHTABLESIZE / sizeof(uint)));
+        ref byte d = ref MemoryMarshal.GetReference(dict);
+        return digest.Size < 64 * KB
+            ? CompressDict<UsingExtDict, DictSmall>(table, DictIndex, ref src, srcSize, ref dst, dstCapacity, acceleration, ref d, digest.Size, null, 0)
+            : CompressDict<UsingExtDict, NoDictIssue>(table, DictIndex, ref src, srcSize, ref dst, dstCapacity, acceleration, ref d, digest.Size, null, 0);
+    }
+
+    /// <summary>
+    /// LZ4_compress_fast_continue() on a stream without history (a dictionary too small to be one) : from 1 KB, the table
+    /// is cleared and indexes restart from 0 (as single-shot compression, byU32) ; below, stale entries are rejected
+    /// (prefix mode, dictSmall : only the input's positions are candidates).
+    /// </summary>
+    private static int CompressWithoutDict(uint* table, ref byte src, ref byte dst, int srcSize, int dstCapacity, int acceleration)
+    {
+        new Span<byte>(table, LZ4_HASHTABLESIZE).Clear();
+        return srcSize >= ClearTableThreshold
+            ? CompressGeneric<ByU32, LimitedOutput>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration)
+            : CompressDict<UsingExtDict, DictSmall>(table, 2 * DictIndex, ref src, srcSize, ref dst, dstCapacity, acceleration, ref NullRef<byte>(), 0, null, 0);
+    }
+
+    /// <summary>
+    /// LZ4F_compressBlock() with a CDict : an independent block (or the single block of a frame), on a stream reset with
+    /// the dictionary attached (LZ4_attach_dictionary()), then LZ4_compress_fast_continue() : from 2 KB, the dictionary's
+    /// table is copied (extDict mode) ; below, looked into on a miss (dictCtx mode). <paramref name="table"/> : scratch,
+    /// LZ4_HASHTABLESIZE bytes.
+    /// </summary>
+    public static int CompressIndependentUsingDict(uint* table, ref byte src, ref byte dst, int srcSize, int dstCapacity, int acceleration,
+        Digest digest, ReadOnlySpan<byte> dict)
+    {
+        acceleration = ClampAcceleration(acceleration);
+        if (Trivial(ref dst, srcSize, dstCapacity, out int result))
+        {
+            return result;
+        }
+
+        if (digest.Size == 0)
+        {
+            return CompressWithoutDict(table, ref src, ref dst, srcSize, dstCapacity, acceleration);   // not attached
+        }
+
+        ref byte d = ref MemoryMarshal.GetReference(dict);
+        if (srcSize >= DictCtxCopyThreshold)
+        {
+            digest.Table.AsSpan().CopyTo(new Span<uint>(table, LZ4_HASHTABLESIZE / sizeof(uint)));
+            return CompressDict<UsingExtDict, NoDictIssue>(table, DictIndex, ref src, srcSize, ref dst, dstCapacity, acceleration, ref d, digest.Size, null, 0);
+        }
+
+        // the stream's own entries (stale : before the 64 KB gap of the reset) are all misses : as a cleared table
+        new Span<byte>(table, LZ4_HASHTABLESIZE).Clear();
+        return CompressDict<UsingDictCtx, NoDictIssue>(table, 2 * DictIndex, ref src, srcSize, ref dst, dstCapacity, acceleration,
+            ref d, digest.Size, digest.TablePtr, DictIndex);
+    }
+
+    /// <summary>
+    /// The first block of a frame of linked blocks with a CDict (a full block, larger than 2 KB) : the dictionary's table
+    /// copied into the frame's <paramref name="table"/>, extDict mode. The next blocks continue in prefix mode, with
+    /// indexes offset by 64 KB (the frame starts at index 64 KB) : the dictionary is then out of reach.
+    /// </summary>
+    public static int CompressFirstLinkedUsingDict(uint* table, ref byte src, ref byte dst, int srcSize, int dstCapacity, int acceleration,
+        Digest digest, ReadOnlySpan<byte> dict)
+    {
+        acceleration = ClampAcceleration(acceleration);
+        digest.Table.AsSpan().CopyTo(new Span<uint>(table, LZ4_HASHTABLESIZE / sizeof(uint)));
+        if (Trivial(ref dst, srcSize, dstCapacity, out int result))
+        {
+            return result;
+        }
+
+        return CompressDict<UsingExtDict, NoDictIssue>(table, DictIndex, ref src, srcSize, ref dst, dstCapacity, acceleration,
+            ref MemoryMarshal.GetReference(dict), digest.Size, null, 0);
+    }
+
+    /// <summary>Index of the first block of a linked frame with a (non-empty) dictionary.</summary>
+    public const uint LinkedDictIndex = DictIndex;
+
+    // compile-time directives of the dictionary modes
+    internal interface IDictMode
+    {
+    }
+
+    /// <summary>usingExtDict : the dictionary's positions are in the context's own table (below startIndex).</summary>
+    internal struct UsingExtDict : IDictMode
+    {
+    }
+
+    /// <summary>usingDictCtx : the context's table holds the input's positions, the dictionary's table is looked into on a miss.</summary>
+    internal struct UsingDictCtx : IDictMode
+    {
+    }
+
+    internal interface IDictIssue
+    {
+    }
+
+    internal struct NoDictIssue : IDictIssue
+    {
+    }
+
+    /// <summary>dictSmall : the table may hold stale entries, from before the dictionary : they are rejected.</summary>
+    internal struct DictSmall : IDictIssue
+    {
+    }
+
+    /// <summary>
+    /// LZ4_compress_generic_validated() with an external dictionary (byU32, limitedOutput) : usingExtDict or usingDictCtx,
+    /// noDictIssue or dictSmall. The input (<paramref name="source"/>, at index <paramref name="startIndex"/> of
+    /// <paramref name="table"/>) follows the dictionary <paramref name="dict"/> (<paramref name="dictSize"/> bytes, ending
+    /// at index startIndex for usingExtDict ; at index <paramref name="dictCtxOffset"/> of <paramref name="dictTable"/>
+    /// for usingDictCtx). Candidates are positions : a reference is formed only once a candidate passes the checks
+    /// which reject the stale or empty entries (as native, whose pointers then lie outside the buffers).
+    /// The continuation in prefix mode of native (LZ4_compress_resumeWithPrefix(), once the dictionary is out of reach)
+    /// is a speed-up : the extDict mode continues instead, with the same output.
+    /// Presumes 0 &lt; inputSize &lt;= LZ4_MAX_INPUT_SIZE, maxOutputSize &gt; 0.
+    /// </summary>
+    internal static int CompressDict<TDict, TIssue>(uint* table, uint startIndex, ref byte source, int inputSize, ref byte dest,
+        int maxOutputSize, int acceleration, ref byte dict, int dictSize, uint* dictTable, uint dictCtxOffset)
+        where TDict : struct, IDictMode
+        where TIssue : struct, IDictIssue
+    {
+        bool dictCtx = typeof(TDict) == typeof(UsingDictCtx);
+        bool dictSmall = typeof(TIssue) == typeof(DictSmall);
+        uint dictDelta = dictCtx ? startIndex - dictCtxOffset : 0;   // dictCtx indexes comparable with the context's
+        uint prefixIdxLimit = startIndex - (uint)dictSize;            // dictSmall
+
+        ref byte ip = ref source;
+        ref byte anchor = ref source;
+        ref byte iend = ref Add(ref source, inputSize);
+        ref byte matchlimit = ref source;     // set after the size check : would precede a small input
+        nint mflimitPlusOne = 0;              // position of iend - MFLIMIT + 1, within source
+
+        ref byte op = ref dest;
+        ref byte olimit = ref Add(ref dest, maxOutputSize);
+
+        uint forwardH;
+        uint offset = 0;
+        bool inDict = false;                  // the match is within the dictionary (lowLimit == dictionary)
+        nint matchPos = 0;                    // position of the match : within the dictionary if inDict, within source otherwise
+        ref byte match = ref source;          // placeholders (parameter-derived refs : same ref-safe scope)
+        ref byte token = ref dest;
+
+        if (inputSize < LZ4_minLength)
+        {
+            goto _last_literals;   // Input too small, no compression (all literals)
+        }
+
+        mflimitPlusOne = inputSize - MFLIMIT + 1;
+        matchlimit = ref Subtract(ref iend, LASTLITERALS);
+
+        // First Byte
+        table[HashPosition<ByU32>(ref ip)] = startIndex;
+        ip = ref Add(ref ip, 1);
+        forwardH = HashPosition<ByU32>(ref ip);
+
+        // Main Loop
+        for (; ; )
+        {
+            // Find a match
+            {
+                nint forwardIp = ByteOffset(ref source, ref ip);
+                int step = 1;
+                int searchMatchNb = acceleration << LZ4_skipTrigger;
+                do
+                {
+                    uint h = forwardH;
+                    uint curIndex = startIndex + (uint)forwardIp;
+                    uint matchIndex = table[h];
+                    ip = ref Add(ref source, forwardIp);
+                    forwardIp += step;
+                    step = searchMatchNb++ >> LZ4_skipTrigger;
+
+                    if (forwardIp > mflimitPlusOne)
+                    {
+                        goto _last_literals;
+                    }
+
+                    if (dictCtx && (matchIndex < startIndex))
+                    {
+                        // there was no match, try the dictionary
+                        matchIndex = dictTable[h] + dictDelta;
+                    }
+
+                    forwardH = HashPosition<ByU32>(ref Add(ref source, forwardIp));
+                    table[h] = curIndex;
+
+                    if (dictSmall && (matchIndex < prefixIdxLimit))
+                    {
+                        continue;   // match outside of valid area
+                    }
+
+                    if (matchIndex + LZ4_DISTANCE_MAX < curIndex)
+                    {
+                        continue;   // too far
+                    }
+
+                    match = ref Candidate(matchIndex, startIndex, dictSize, ref source, ref dict, out inDict, out matchPos, out bool valid);
+                    if (!valid)
+                    {
+                        continue;   // before the dictionary : stale entry (see Candidate)
+                    }
+
+                    if (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip))
+                    {
+                        offset = curIndex - matchIndex;
+                        break;   // match found
+                    }
+                } while (true);
+            }
+
+            // Catch up : the match can't extend before the start of its buffer (lowLimit)
+            if ((matchPos > 0) && (Subtract(ref ip, 1) == Subtract(ref match, 1)))
+            {
+                do
+                {
+                    ip = ref Subtract(ref ip, 1);
+                    match = ref Subtract(ref match, 1);
+                    matchPos--;
+                }
+                while ((IsAddressGreaterThan(ref ip, ref anchor) & (matchPos > 0)) && (Subtract(ref ip, 1) == Subtract(ref match, 1)));
+            }
+
+            // Encode Literals
+            {
+                uint litLength = (uint)ByteOffset(ref anchor, ref ip);
+                token = ref op;
+                op = ref Add(ref op, 1);
+                if ((nint)litLength + (2 + 1 + LASTLITERALS) + (nint)(litLength / 255) > ByteOffset(ref op, ref olimit))
+                {
+                    return 0;   // cannot compress within dst budget
+                }
+
+                if (litLength >= RUN_MASK)
+                {
+                    uint len = litLength - RUN_MASK;
+                    token = (byte)(RUN_MASK << ML_BITS);
+                    for (; len >= 255; len -= 255)
+                    {
+                        op = 255;
+                        op = ref Add(ref op, 1);
+                    }
+                    op = (byte)len;
+                    op = ref Add(ref op, 1);
+                }
+                else
+                {
+                    token = (byte)(litLength << ML_BITS);
+                }
+
+                // Copy Literals
+                WildCopy8(ref op, ref anchor, ref Add(ref op, litLength));
+                op = ref Add(ref op, litLength);
+            }
+
+        _next_match:
+            // Encode Offset
+            WriteUnaligned<ushort>(ref op, (ushort)offset);
+            op = ref Add(ref op, 2);
+
+            // Encode MatchLength
+            {
+                uint matchCode;
+                if (inDict)
+                {
+                    // match within the dictionary : counted up to its end, then on into the input
+                    nint inDictLength = dictSize - matchPos;
+                    ref byte limit = ref (inDictLength < ByteOffset(ref ip, ref matchlimit)) ? ref Add(ref ip, inDictLength) : ref matchlimit;
+                    matchCode = Count(ref Add(ref ip, MINMATCH), ref Add(ref match, MINMATCH), ref limit);
+                    ip = ref Add(ref ip, (nint)matchCode + MINMATCH);
+                    if (AreSame(ref ip, ref limit))
+                    {
+                        uint more = Count(ref limit, ref source, ref matchlimit);
+                        matchCode += more;
+                        ip = ref Add(ref ip, more);
+                    }
+                }
+                else
+                {
+                    matchCode = Count(ref Add(ref ip, MINMATCH), ref Add(ref match, MINMATCH), ref matchlimit);
+                    ip = ref Add(ref ip, (nint)matchCode + MINMATCH);
+                }
+
+                if ((1 + LASTLITERALS) + (nint)((matchCode + 240) / 255) > ByteOffset(ref op, ref olimit))
+                {
+                    return 0;
+                }
+
+                if (matchCode >= ML_MASK)
+                {
+                    token += (byte)ML_MASK;
+                    matchCode -= ML_MASK;
+                    WriteUnaligned<uint>(ref op, 0xFFFFFFFF);
+                    while (matchCode >= 4 * 255)
+                    {
+                        op = ref Add(ref op, 4);
+                        WriteUnaligned<uint>(ref op, 0xFFFFFFFF);
+                        matchCode -= 4 * 255;
+                    }
+                    op = ref Add(ref op, matchCode / 255);
+                    op = (byte)(matchCode % 255);
+                    op = ref Add(ref op, 1);
+                }
+                else
+                {
+                    token += (byte)matchCode;
+                }
+            }
+
+            anchor = ref ip;
+
+            // Test end of chunk
+            if (ByteOffset(ref source, ref ip) >= mflimitPlusOne)
+            {
+                break;
+            }
+
+            // Fill table, and test next position.
+            // First, the position after the previous occurrence of ip-1, if it matches 8+ bytes.
+            {
+                uint h = HashPosition<ByU32>(ref ip);
+                uint curIndex = startIndex + (uint)ByteOffset(ref source, ref ip);
+                uint hPrev = HashPosition<ByU32>(ref Subtract(ref ip, 1));
+                uint prevIndex = table[hPrev];
+                uint matchIndex;
+                table[hPrev] = curIndex - 1;
+                if (dictCtx && (prevIndex < startIndex))
+                {
+                    // no occurrence in the current context : try the dictionary
+                    prevIndex = dictTable[hPrev] + dictDelta;
+                }
+
+                {
+                    uint ctxIndex = prevIndex + 1;
+                    bool ctxFound = false;
+                    if ((!dictSmall || (ctxIndex >= prefixIdxLimit))
+                        && (ctxIndex + LZ4_DISTANCE_MAX >= curIndex)
+                        && ((ctxIndex >= startIndex) || (ctxIndex + 8 <= startIndex)))   // the 8 compared bytes are within the dictionary
+                    {
+                        ref byte ctxMatch = ref Candidate(ctxIndex, startIndex, dictSize, ref source, ref dict, out _, out _, out bool ctxValid);
+                        ctxFound = ctxValid && Match8(ref ctxMatch, ref ip);
+                    }
+
+                    if (ctxFound)
+                    {
+                        matchIndex = ctxIndex;
+                    }
+                    else
+                    {
+                        matchIndex = table[h];
+                        if (dictCtx && (matchIndex < startIndex))
+                        {
+                            matchIndex = dictTable[h] + dictDelta;
+                        }
+                    }
+                }
+
+                table[h] = curIndex;
+                if ((!dictSmall || (matchIndex >= prefixIdxLimit))
+                    && (matchIndex + LZ4_DISTANCE_MAX >= curIndex))
+                {
+                    match = ref Candidate(matchIndex, startIndex, dictSize, ref source, ref dict, out inDict, out matchPos, out bool valid);
+                    if (valid && (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip)))
+                    {
+                        token = ref op;
+                        op = ref Add(ref op, 1);
+                        token = 0;
+                        offset = curIndex - matchIndex;
+                        goto _next_match;
+                    }
+                }
+            }
+
+            // Prepare next loop
+            ip = ref Add(ref ip, 1);
+            forwardH = HashPosition<ByU32>(ref ip);
+        }
+
+    _last_literals:
+        // Encode Last Literals
+        {
+            nint lastRun = ByteOffset(ref anchor, ref iend);
+            if (lastRun + 1 + ((lastRun + 255 - (nint)RUN_MASK) / 255) > ByteOffset(ref op, ref olimit))
+            {
+                return 0;
+            }
+
+            if (lastRun >= RUN_MASK)
+            {
+                nint accumulator = lastRun - (nint)RUN_MASK;
+                op = (byte)(RUN_MASK << ML_BITS);
+                op = ref Add(ref op, 1);
+                for (; accumulator >= 255; accumulator -= 255)
+                {
+                    op = 255;
+                    op = ref Add(ref op, 1);
+                }
+                op = (byte)accumulator;
+                op = ref Add(ref op, 1);
+            }
+            else
+            {
+                op = (byte)(lastRun << ML_BITS);
+                op = ref Add(ref op, 1);
+            }
+            MemoryMarshal.CreateReadOnlySpan(ref anchor, (int)lastRun).CopyTo(MemoryMarshal.CreateSpan(ref op, (int)lastRun));
+            op = ref Add(ref op, lastRun);
+        }
+
+        return (int)ByteOffset(ref dest, ref op);
+    }
+
+    /// <summary>
+    /// The candidate of index <paramref name="matchIndex"/> (comparable with the context's) : within the dictionary
+    /// below startIndex (which ends there, in both modes), within the input otherwise. false for a position before the
+    /// dictionary start : with valid tables, the checks reject those first (native would point outside the buffers).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref byte Candidate(uint matchIndex, uint startIndex, int dictSize, ref byte source, ref byte dict,
+        out bool inDict, out nint pos, out bool valid)
+    {
+        if (matchIndex >= startIndex)
+        {
+            inDict = false;
+            pos = (nint)(matchIndex - startIndex);
+            valid = true;
+            return ref Add(ref source, pos);
+        }
+
+        inDict = true;
+        pos = dictSize - (nint)(startIndex - matchIndex);
+        valid = pos >= 0;
+        return ref valid ? ref Add(ref dict, pos) : ref dict;
+    }
+
     /// <summary>
     /// LZ4_compress_generic_validated() with noDictIssue, and startIndex == currentOffset == the position of the input
     /// within <paramref name="base"/> : indexes are positions relative to base.

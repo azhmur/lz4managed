@@ -135,6 +135,30 @@ public static class LZ4Codec
         return BufferWriterHelper.GetSpan(destination, CompressBound(source.Length));
     }
 
+    /// <summary>
+    /// Compresses <paramref name="source"/> with <paramref name="dictionary"/> as history : as LZ4_loadDictSlow() of the
+    /// dictionary, then LZ4_compress_fast_continue(). Decompress with
+    /// <see cref="Decompress(ReadOnlySpan{byte}, Span{byte}, ReadOnlySpan{byte})"/> and the dictionary content.
+    /// </summary>
+    /// <returns>Number of bytes written into destination, or 0 if it doesn't fit.</returns>
+    public static int Compress(ReadOnlySpan<byte> source, Span<byte> destination, LZ4Dictionary dictionary, int acceleration = DefaultAcceleration)
+    {
+        ArgumentNullException.ThrowIfNull(dictionary);
+        return LZ4Fast.CompressUsingDict(ref MemoryMarshal.GetReference(source), ref MemoryMarshal.GetReference(destination),
+            source.Length, destination.Length, acceleration, dictionary.Fast, dictionary.Span);
+    }
+
+    /// <summary>
+    /// Decompresses a full LZ4 block compressed with <paramref name="dictionary"/> as history (LZ4_decompress_safe_usingDict()) :
+    /// the dictionary content (its last 64 KB are reachable), wherever it is in memory.
+    /// </summary>
+    /// <returns>As <see cref="Decompress(ReadOnlySpan{byte}, Span{byte})"/>.</returns>
+    public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination, ReadOnlySpan<byte> dictionary)
+    {
+        return LZ4Decoder.DecompressSafeUsingDict(ref MemoryMarshal.GetReference(source), ref MemoryMarshal.GetReference(destination),
+            source.Length, destination.Length, dictionary);
+    }
+
     /// <summary>Convenience helper : compresses into a new array of the exact compressed size.</summary>
     public static byte[] Compress(ReadOnlySpan<byte> source, int acceleration = DefaultAcceleration)
     {

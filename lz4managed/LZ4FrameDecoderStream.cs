@@ -9,7 +9,7 @@ namespace LZ4Managed;
 
 /// <summary>
 /// Decompresses LZ4 frames read from an underlying stream : all frames until its end (concatenated frames,
-/// skippable frames skipped), with the validations of <see cref="LZ4Frame.Decompress(ReadOnlySpan{byte})"/>.
+/// skippable frames skipped), with the validations of <see cref="LZ4Frame.Decompress(ReadOnlySpan{byte}, LZ4Dictionary?)"/>.
 /// Memory use : about 1 MB for frames of 64 KB and 256 KB blocks, 3 block sizes for larger blocks (1 MB and 4 MB) ;
 /// buffers come from <see cref="System.Buffers.ArrayPool{T}.Shared"/>, and are returned to it on dispose.
 /// </summary>
@@ -38,11 +38,15 @@ public sealed class LZ4FrameDecoderStream : Stream
     private int _outputEnd;
     private readonly byte[] _small = new byte[LZ4FrameEncoder.HeaderSizeMax];
 
+    private readonly LZ4Dictionary? _dictionary;
+
     /// <summary>Creates a stream decompressing the frames of <paramref name="input"/>.</summary>
     /// <param name="input">Stream holding LZ4 frames.</param>
     /// <param name="leaveOpen">true to leave <paramref name="input"/> open once this stream is disposed.</param>
-    public LZ4FrameDecoderStream(Stream input, bool leaveOpen = false)
+    /// <param name="dictionary">The dictionary the frames were compressed with, if any (each frame uses it).</param>
+    public LZ4FrameDecoderStream(Stream input, bool leaveOpen = false, LZ4Dictionary? dictionary = null)
     {
+        _dictionary = dictionary;
         ArgumentNullException.ThrowIfNull(input);
         if (!input.CanRead)
         {
@@ -398,7 +402,7 @@ public sealed class LZ4FrameDecoderStream : Stream
 
         // linked blocks : the output before pos is the history of the frame (prefix)
         int decoded = LZ4Decoder.DecompressSafe(ref MemoryMarshal.GetReference(block), ref _output[pos],
-            blockSize, _maxBlockSize, _header.Independent ? 0 : pos);
+            blockSize, _maxBlockSize, _header.Independent ? 0 : pos, _dictionary is null ? default : _dictionary.Span);
         if (decoded < 0)
         {
             throw new InvalidDataException("Corrupted LZ4 block.");

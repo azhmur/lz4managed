@@ -159,8 +159,80 @@ internal static class LZ4Decoder
     /// Equivalent of LZ4_decompress_safe_withSmallPrefix() (prefixSize &lt; 64 KB - 1, lowPrefix = dst - prefixSize),
     /// and of LZ4_decompress_safe_withPrefix64k() (larger prefixes : offsets &lt;= 65535 can't reach beyond lowPrefix).
     /// </summary>
-    public static int DecompressSafe(ref byte src, ref byte dst, int srcSize, int outputSize, int prefixSize)
+    public static int DecompressSafe(ref byte src, ref byte dst, int srcSize, int outputSize, int prefixSize) =>
+        Decompress<NoExtDict>(ref src, ref dst, srcSize, outputSize, prefixSize, ref NullRef<byte>(), 0);
+
+    /// <summary>
+    /// LZ4_decompress_safe_usingDict() : with <paramref name="dictionary"/> as history of the block, wherever it is.
+    /// The dictionary right before dst is the prefix mode ; elsewhere, the external dictionary mode
+    /// (LZ4_decompress_safe_forceExtDict()).
+    /// </summary>
+    public static int DecompressSafeUsingDict(ref byte src, ref byte dst, int srcSize, int outputSize, ReadOnlySpan<byte> dictionary)
     {
+        if (dictionary.IsEmpty)
+        {
+            return DecompressSafe(ref src, ref dst, srcSize, outputSize, 0);
+        }
+
+        ref byte dictStart = ref MemoryMarshal.GetReference(dictionary);
+        if (AreSame(ref Add(ref dictStart, dictionary.Length), ref dst))
+        {
+            return DecompressSafe(ref src, ref dst, srcSize, outputSize, dictionary.Length);
+        }
+
+        return Decompress<ExtDict>(ref src, ref dst, srcSize, outputSize, 0, ref dictStart, dictionary.Length);
+    }
+
+    /// <summary>
+    /// A block of a frame : <paramref name="prefixSize"/> bytes of history before dst (previous linked blocks), and before
+    /// them, the frame's dictionary <paramref name="dictionary"/> (external), reachable while the prefix is under 64 KB.
+    /// </summary>
+    public static int DecompressSafe(ref byte src, ref byte dst, int srcSize, int outputSize, int prefixSize, ReadOnlySpan<byte> dictionary)
+    {
+        if (dictionary.IsEmpty || (prefixSize >= LZ4_DISTANCE_MAX))
+        {
+            return DecompressSafe(ref src, ref dst, srcSize, outputSize, prefixSize);
+        }
+
+        return Decompress<ExtDict>(ref src, ref dst, srcSize, outputSize, prefixSize, ref MemoryMarshal.GetReference(dictionary), dictionary.Length);
+    }
+
+    // compile-time directive : the external dictionary mode (dict == usingExtDict), specialized by the JIT
+    private interface IDictMode
+    {
+    }
+
+    private struct NoExtDict : IDictMode
+    {
+    }
+
+    private struct ExtDict : IDictMode
+    {
+    }
+
+    /// <summary>
+    /// LZ4_copyExtDictMatch() : copies a match starting <paramref name="inDict"/> bytes before the block start
+    /// (within the external dictionary, ending at <paramref name="dictEnd"/>), possibly stretching into the block.
+    /// </summary>
+    private static void CopyExtDictMatch(ref byte op, nint length, nint inDict, ref byte lowPrefix, ref byte dictEnd)
+    {
+        if (length <= inDict)
+        {
+            // match fits entirely within external dictionary : just copy (memmove : the dictionary may be anywhere)
+            MemoryMarshal.CreateReadOnlySpan(ref Subtract(ref dictEnd, inDict), (int)length).CopyTo(MemoryMarshal.CreateSpan(ref op, (int)length));
+            return;
+        }
+
+        // match stretches into both external dictionary and current block
+        MemoryMarshal.CreateReadOnlySpan(ref Subtract(ref dictEnd, inDict), (int)inDict).CopyTo(MemoryMarshal.CreateSpan(ref op, (int)inDict));
+        CopyMatchExact(ref Add(ref op, inDict), ref lowPrefix, length - inDict);
+    }
+
+    private static int Decompress<TDict>(ref byte src, ref byte dst, int srcSize, int outputSize, int prefixSize,
+        ref byte dictStart, int dictSize)
+        where TDict : struct, IDictMode
+    {
+        bool extDict = typeof(TDict) == typeof(ExtDict);
         if (IsNullRef(ref src) || (outputSize < 0))
         {
             return -1;
@@ -188,6 +260,7 @@ internal static class LZ4Decoder
         ref byte op = ref dst;
         ref byte oend = ref Add(ref dst, outputSize);
         ref byte lowPrefix = ref Subtract(ref dst, prefixSize);
+        ref byte dictEnd = ref Add(ref dictStart, dictSize);   // extDict only
 
         ref byte match = ref dst;   // placeholder (a parameter-derived ref : same ref-safe scope)
         nint offset;
@@ -198,6 +271,13 @@ internal static class LZ4Decoder
         nint consumed;
 
         if (outputSize < FASTLOOP_SAFE_DISTANCE)
+        {
+            goto _safe_decode;
+        }
+
+        // Ring buffer restarting at its beginning : the oldest referenced history lies in the external dictionary,
+        // just ahead of op, which the fast loop's wide copies could overwrite (addresses compared as native does)
+        if (extDict && ((nuint)ByteOffset(ref lowPrefix, ref dictEnd) - LZ4_DISTANCE_MAX < FASTLOOP_SAFE_DISTANCE))
         {
             goto _safe_decode;
         }
@@ -284,10 +364,29 @@ internal static class LZ4Decoder
                 continue;
             }
 
-            // checkOffset : match + dictSize(0) < lowPrefix
-            if (offset > ByteOffset(ref lowPrefix, ref op))
+            // checkOffset : match + dictSize < lowPrefix
+            nint opPos = ByteOffset(ref lowPrefix, ref op);
+            if (offset > opPos)
             {
-                goto _offset_error;
+                if (!extDict || (offset > opPos + dictSize))
+                {
+                    goto _offset_error;
+                }
+
+                // match starting within external dictionary
+                nint inDict = offset - opPos;
+                if (ml + 16 <= inDict)
+                {
+                    // match within dictionary, followed by 16 more bytes of dictionary : wild copy
+                    WildCopy16(ref op, ref Subtract(ref dictEnd, inDict), ref Add(ref op, ml));
+                }
+                else
+                {
+                    CopyExtDictMatch(ref op, ml, inDict, ref lowPrefix, ref dictEnd);
+                }
+
+                op = ref Add(ref op, ml);
+                continue;
             }
 
             match = ref Subtract(ref op, offset);
@@ -403,14 +502,13 @@ internal static class LZ4Decoder
 
     _safe_match_copy:
         // literals copied, match fully decoded (ml includes MINMATCH), offset not validated yet
-        if (offset > ByteOffset(ref lowPrefix, ref op))
         {
-            goto _offset_error;   // Error : offset outside buffers
-        }
+            nint opPos = ByteOffset(ref lowPrefix, ref op);
+            if ((offset > opPos) && (!extDict || (offset > opPos + dictSize)))
+            {
+                goto _offset_error;   // Error : offset outside buffers
+            }
 
-        match = ref Subtract(ref op, offset);
-
-        {
             nint oRem = ByteOffset(ref op, ref oend);
 
             // end of block : the last LASTLITERALS bytes must be literals
@@ -418,6 +516,16 @@ internal static class LZ4Decoder
             {
                 goto _dst_too_small;
             }
+
+            // match starting within external dictionary
+            if (extDict && (offset > opPos))
+            {
+                CopyExtDictMatch(ref op, ml, offset - opPos, ref lowPrefix, ref dictEnd);
+                op = ref Add(ref op, ml);
+                goto _safe_decode;
+            }
+
+            match = ref Subtract(ref op, offset);
 
             // close to block end : no wild copy
             if (ml > oRem - MATCH_SAFEGUARD_DISTANCE)

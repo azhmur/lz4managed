@@ -34,6 +34,7 @@ internal static unsafe class LZ4FrameEncoder
         public uint DictId;
         public int CompressionLevel;
         public bool FavorDecSpeed;
+        public LZ4Dictionary? Dictionary;  // LZ4F_compressFrame_usingCDict()
 
         public readonly int BlockSize => GetBlockSize(BlockSizeId);
 
@@ -57,6 +58,7 @@ internal static unsafe class LZ4FrameEncoder
             prefs.DictId = options.DictionaryId;
             prefs.CompressionLevel = options.CompressionLevel;
             prefs.FavorDecSpeed = options.FavorDecompressionSpeed;
+            prefs.Dictionary = options.Dictionary;
             if (srcSize <= GetBlockSize(prefs.BlockSizeId))
             {
                 prefs.Independent = true;   // only one block => no need for inter-block link
@@ -266,6 +268,8 @@ internal static unsafe class LZ4FrameEncoder
         private ulong* _fastTable;
         private long _fastShift;   // fast index of frame position p : p - _fastShift
         private LZ4HC.FrameState _hcState;
+        private LZ4Dictionary? _dictionary;
+        private bool _dictionaryPending;   // linked blocks : the first block, compressed with the dictionary, is still to come
 
         /// <summary>
         /// <paramref name="fastTable"/> : LZ4_HASHTABLESIZE bytes, for the lifetime of the frame.
@@ -279,6 +283,14 @@ internal static unsafe class LZ4FrameEncoder
             e._blockChecksum = prefs.BlockChecksum;
             e._acceleration = LevelToAcceleration(prefs.CompressionLevel);
             e._fastTable = fastTable;
+            e._dictionary = prefs.Dictionary;
+            if (e._dictionary != null && e._hc)
+            {
+                throw new NotSupportedException("Dictionaries are not supported yet at HC levels (2 and more).");
+            }
+
+            // linked blocks with a dictionary (of 8 bytes at least : a smaller one is ignored) : see CompressBlock
+            e._dictionaryPending = !e._independent && e._dictionary != null && !e._hc && e._dictionary.Fast.Size > 0;
             if (e._hc)
             {
                 if (workspace != null)
@@ -345,7 +357,18 @@ internal static unsafe class LZ4FrameEncoder
             }
             else if (_independent)
             {
-                cSize = LZ4Fast.Compress(ref block, ref cDst, blockSize, cCapacity, _acceleration);
+                cSize = _dictionary is null
+                    ? LZ4Fast.Compress(ref block, ref cDst, blockSize, cCapacity, _acceleration)
+                    : LZ4Fast.CompressIndependentUsingDict((uint*)_fastTable, ref block, ref cDst, blockSize, cCapacity, _acceleration,
+                        _dictionary.Fast, _dictionary.Span);
+            }
+            else if (_dictionaryPending)
+            {
+                // first block : the dictionary's table, extDict mode ; the frame starts at index 64 KB
+                _dictionaryPending = false;
+                _fastShift = blockPos - LZ4Fast.LinkedDictIndex;
+                cSize = LZ4Fast.CompressFirstLinkedUsingDict((uint*)_fastTable, ref block, ref cDst, blockSize, cCapacity, _acceleration,
+                    _dictionary!.Fast, _dictionary.Span);
             }
             else
             {
