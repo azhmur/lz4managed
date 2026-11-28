@@ -255,8 +255,25 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 | `shared/` | P/Invoke bindings to the native library, test data generators |
 | `lz4managed.Tests/` | validation of the managed port against the native implementation (xunit) |
 | `lz4managed.Benchmarks/` | throughput comparison managed vs native |
+| `lz4managed.Demo/` | GitHub JSON vs. MessagePack with a trained LZ4 dictionary |
 | `lz4managed.MessagePack/` | prototype LZ4 frame processor for MessagePack-CSharp v4 (RC) |
 | `lz4managed.MessagePack.Tests/` | the prototype against v4's native processor (xunit) |
+
+## GitHub dictionary demo
+
+```sh
+dotnet run --project lz4managed.Demo -c Release -- 42
+```
+
+The demo uses the seed to choose a starting repository ID and shuffle 1,100 distinct records from
+[GitHub's public repositories endpoint](https://docs.github.com/en/rest/repos/repos#list-public-repositories).
+Omit the seed for a new sample. The demo uses the live API without authentication.
+
+It converts each complete repository object to MessagePack, trains a FastCover dictionary on 100 records,
+and verifies that the remaining 1,000 round-trip through dictionary-compressed LZ4 frames.
+The table compares the original UTF-8 JSON object bytes, plain MessagePack, and one LZ4 frame per item
+with and without the dictionary. JSON totals exclude the surrounding page arrays and HTTP overhead.
+The final row adds the one-time cost of sending the dictionary.
 
 ## Build, test, benchmark
 

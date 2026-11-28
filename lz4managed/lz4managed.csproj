@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="lz4managed.Demo" />
     <InternalsVisibleTo Include="lz4managed.Tests" />
   </ItemGroup>
 
