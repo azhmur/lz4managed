@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Runtime.InteropServices;
@@ -121,24 +122,51 @@ internal static class LZ4FrameDecoder
     /// <summary>Decodes all frames of <paramref name="src"/> into <paramref name="dst"/>.</summary>
     public static LZ4FrameStatus Decode(ReadOnlySpan<byte> src, Span<byte> dst, out int written)
     {
-        int ip = 0;
-        int op = 0;
-        LZ4FrameStatus status = LZ4FrameStatus.Ok;
-        while (ip < src.Length && status == LZ4FrameStatus.Ok)
-        {
-            status = DecodeFrame(src.Slice(ip), dst, ref op, out int consumed);
-            ip += consumed;
-        }
-
-        written = op;
+        var output = new SpanFrameOutput(dst);
+        LZ4FrameStatus status = DecodeAll(src, ref output);
+        written = output.Written;
         return status;
     }
 
     /// <summary>
-    /// Decodes one frame (or skips one skippable frame) at the start of <paramref name="src"/>,
-    /// into <paramref name="dst"/> from position <paramref name="op"/>.
+    /// Decodes all frames of <paramref name="src"/> into <paramref name="dst"/>. Never returns
+    /// <see cref="LZ4FrameStatus.DestinationTooSmall"/> : the writer grows as needed.
+    /// On error, the data of the frames (and of the blocks of unknown-size frames) decoded before it is committed already.
     /// </summary>
-    private static LZ4FrameStatus DecodeFrame(ReadOnlySpan<byte> src, Span<byte> dst, ref int op, out int consumed)
+    public static LZ4FrameStatus Decode(ReadOnlySpan<byte> src, IBufferWriter<byte> dst, out long written)
+    {
+        var output = new BufferWriterFrameOutput(dst);
+        try
+        {
+            LZ4FrameStatus status = DecodeAll(src, ref output);
+            written = output.Written;
+            // frames of known size are decoded into a span of exactly their content size : a block decoding beyond it
+            // doesn't fit, which means the content size is wrong
+            return status == LZ4FrameStatus.DestinationTooSmall ? LZ4FrameStatus.FrameSizeWrong : status;
+        }
+        finally
+        {
+            output.Dispose();
+        }
+    }
+
+    private static LZ4FrameStatus DecodeAll<TOutput>(ReadOnlySpan<byte> src, ref TOutput output)
+        where TOutput : IFrameOutput, allows ref struct
+    {
+        int ip = 0;
+        LZ4FrameStatus status = LZ4FrameStatus.Ok;
+        while (ip < src.Length && status == LZ4FrameStatus.Ok)
+        {
+            status = DecodeFrame(src.Slice(ip), ref output, out int consumed);
+            ip += consumed;
+        }
+
+        return status;
+    }
+
+    /// <summary>Decodes one frame (or skips one skippable frame) at the start of <paramref name="src"/>, into <paramref name="output"/>.</summary>
+    private static LZ4FrameStatus DecodeFrame<TOutput>(ReadOnlySpan<byte> src, ref TOutput output, out int consumed)
+        where TOutput : IFrameOutput, allows ref struct
     {
         consumed = 0;
         if (src.Length < 4)
@@ -174,8 +202,8 @@ internal static class LZ4FrameDecoder
         int crcSize = header.BlockChecksum ? BlockChecksumSize : 0;
         bool checkSize = header.ContentSize != 0;   // 0 : unknown size, as native
         ulong remaining = header.ContentSize;
-        int frameStart = op;
         int ip = header.HeaderSize;
+        output.BeginFrame(in header, maxBlockSize, src.Length);
 
         while (true)
         {
@@ -210,6 +238,7 @@ internal static class LZ4FrameDecoder
             }
 
             int decoded;
+            Span<byte> target = output.GetBlockTarget(out int prefixSize);
             if ((blockHeader & BlockUncompressedFlag) != 0)
             {
                 if (checkSize && (ulong)blockSize > remaining)
@@ -217,20 +246,20 @@ internal static class LZ4FrameDecoder
                     return LZ4FrameStatus.FrameSizeWrong;
                 }
 
-                if (dst.Length - op < blockSize)
+                if (target.Length < blockSize)
                 {
                     return LZ4FrameStatus.DestinationTooSmall;
                 }
 
-                block.CopyTo(dst.Slice(op));
+                block.CopyTo(target);
                 decoded = blockSize;
             }
             else
             {
-                int capacity = Math.Min(maxBlockSize, dst.Length - op);
-                int prefixSize = header.Independent ? 0 : op - frameStart;
+                // an empty target gives a reference to its end (dst[dst.Length] : nothing is written there)
+                int capacity = Math.Min(maxBlockSize, target.Length);
                 decoded = LZ4Decoder.DecompressSafe(ref MemoryMarshal.GetReference(block),
-                    ref RefAt(dst, op), blockSize, capacity, prefixSize);
+                    ref MemoryMarshal.GetReference(target), blockSize, capacity, prefixSize);
                 if (decoded < 0)
                 {
                     // output full with input left : the block would decode beyond dst, unless dst can hold a whole block
@@ -250,7 +279,7 @@ internal static class LZ4FrameDecoder
                 remaining -= (ulong)decoded;
             }
 
-            op += decoded;
+            output.Commit(decoded);
             ip += blockSize + crcSize;
         }
 
@@ -267,8 +296,7 @@ internal static class LZ4FrameDecoder
                 return LZ4FrameStatus.FrameTruncated;
             }
 
-            if (BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(ip))
-                != XxHash32.HashToUInt32(dst.Slice(frameStart, op - frameStart), 0))
+            if (BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(ip)) != output.ContentChecksum())
             {
                 return LZ4FrameStatus.ContentChecksumInvalid;
             }
@@ -276,11 +304,8 @@ internal static class LZ4FrameDecoder
             ip += 4;
         }
 
+        output.EndFrame();
         consumed = ip;
         return LZ4FrameStatus.Ok;
     }
-
-    /// <summary>Reference to dst[pos], valid for pos == dst.Length (empty remainder : nothing is written there).</summary>
-    private static ref byte RefAt(Span<byte> dst, int pos) =>
-        ref System.Runtime.CompilerServices.Unsafe.Add(ref MemoryMarshal.GetReference(dst), pos);
 }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using LZ4Managed.Internal;
 
 namespace LZ4Managed;
@@ -26,6 +27,21 @@ public static class LZ4Frame
     /// <exception cref="ArgumentException">Invalid options, or source larger than <see cref="LZ4Codec.MaxInputSize"/>.</exception>
     public static int Compress(ReadOnlySpan<byte> source, Span<byte> destination, LZ4FrameOptions? options = null)
     {
+        options = Validate(options);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(source.Length, LZ4Codec.MaxInputSize, nameof(source));
+        return LZ4FrameEncoder.CompressFrame(source, destination, options);
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="source"/> into a single LZ4 frame appended to <paramref name="destination"/>,
+    /// the same frame as <see cref="Compress(ReadOnlySpan{byte}, Span{byte}, LZ4FrameOptions?)"/>.
+    /// The frame is written block by block : the writer is asked for at most a block size (plus 8 bytes) at a time.
+    /// </summary>
+    /// <returns>Size of the frame written.</returns>
+    /// <exception cref="ArgumentException">Invalid options, or source larger than <see cref="LZ4Codec.MaxInputSize"/>.</exception>
+    public static int Compress(ReadOnlySpan<byte> source, IBufferWriter<byte> destination, LZ4FrameOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
         options = Validate(options);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(source.Length, LZ4Codec.MaxInputSize, nameof(source));
         return LZ4FrameEncoder.CompressFrame(source, destination, options);
@@ -69,6 +85,22 @@ public static class LZ4Frame
         }
 
         return bytesWritten;
+    }
+
+    /// <summary>
+    /// Decompresses all frames of <paramref name="source"/>, appending the content to <paramref name="destination"/>.
+    /// A frame with a content size in its header is decoded in place into one span of that size, committed once the frame
+    /// is checked. Other frames are committed block by block : the writer is asked for at most a block size at a time,
+    /// and linked blocks go through a pooled buffer holding their 64 KB history.
+    /// </summary>
+    /// <returns>Number of bytes appended to destination.</returns>
+    /// <exception cref="InvalidDataException">The input is not valid LZ4 frames. The content decoded before the error
+    /// (previous frames, previous blocks of a frame without content size) has been appended to destination already.</exception>
+    public static long Decompress(ReadOnlySpan<byte> source, IBufferWriter<byte> destination)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        ThrowIfError(LZ4FrameDecoder.Decode(source, destination, out long written));
+        return written;
     }
 
     /// <summary>

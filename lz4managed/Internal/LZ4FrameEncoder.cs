@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Hashing;
 using System.Runtime.CompilerServices;
@@ -163,6 +164,42 @@ internal static unsafe class LZ4FrameEncoder
         }
 
         return pos + WriteFooter(dst.Slice(pos), in prefs, prefs.ContentChecksum ? XxHash32.HashToUInt32(src, 0) : 0);
+    }
+
+    /// <summary>
+    /// <see cref="CompressFrame(ReadOnlySpan{byte}, Span{byte}, LZ4FrameOptions)"/> into a buffer writer, the same frame :
+    /// the header, each block and the footer are written into their own span (at most a block bound), so that the writer
+    /// doesn't need room for the whole frame. Returns the frame size.
+    /// </summary>
+    [SkipLocalsInit]
+    public static int CompressFrame(ReadOnlySpan<byte> src, IBufferWriter<byte> dst, LZ4FrameOptions options)
+    {
+        Prefs prefs = Prefs.ForOnePass(options, src.Length);
+        int total = WriteHeader(BufferWriterHelper.GetSpan(dst, HeaderSizeMax), in prefs);
+        dst.Advance(total);
+
+        if (src.Length > 0)
+        {
+            ulong* fastTable = stackalloc ulong[LZ4Fast.LZ4_HASHTABLESIZE / sizeof(ulong)];
+            BlockEncoder encoder = BlockEncoder.Create(in prefs, fastTable, null);
+            ref byte srcStart = ref MemoryMarshal.GetReference(src);
+            int blockSize = prefs.BlockSize;
+            int blockBound = BlockHeaderSize + blockSize + (prefs.BlockChecksum ? BlockChecksumSize : 0);
+            for (int ip = 0; ip < src.Length; ip += blockSize)
+            {
+                int size = Math.Min(blockSize, src.Length - ip);
+                // the bound of this block : stored uncompressed at worst, which always fits
+                int written = encoder.CompressBlock(ref srcStart, 0, ip, size,
+                    BufferWriterHelper.GetSpan(dst, blockBound - blockSize + size));
+                dst.Advance(written);
+                total += written;
+            }
+        }
+
+        int footer = WriteFooter(BufferWriterHelper.GetSpan(dst, prefs.FooterSize), in prefs,
+            prefs.ContentChecksum ? XxHash32.HashToUInt32(src, 0) : 0);
+        dst.Advance(footer);
+        return total + footer;
     }
 
     /// <summary>Magic number, FLG, BD, optional content size and dictionary ID, header checksum : returns the header size.</summary>

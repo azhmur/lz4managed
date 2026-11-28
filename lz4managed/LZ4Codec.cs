@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using LZ4Managed.Internal;
 
@@ -76,6 +77,62 @@ public static class LZ4Codec
     {
         return LZ4Decoder.DecompressSafe(ref MemoryMarshal.GetReference(source), ref MemoryMarshal.GetReference(destination),
             source.Length, destination.Length);
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="source"/> (LZ4_compress_fast()), appending the block to <paramref name="destination"/> :
+    /// the writer is asked for <see cref="CompressBound"/>(source.Length) bytes.
+    /// </summary>
+    /// <returns>Number of bytes appended to destination.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">source is larger than <see cref="MaxInputSize"/>.</exception>
+    public static int Compress(ReadOnlySpan<byte> source, IBufferWriter<byte> destination, int acceleration = DefaultAcceleration)
+    {
+        Span<byte> span = GetCompressSpan(source, destination);
+        int size = Compress(source, span, acceleration);
+        destination.Advance(size);
+        return size;
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="source"/> with the high compression algorithms (LZ4_compress_HC()), appending the block
+    /// to <paramref name="destination"/> : the writer is asked for <see cref="CompressBound"/>(source.Length) bytes.
+    /// See <see cref="CompressHC(ReadOnlySpan{byte}, Span{byte}, int, bool)"/> for the parameters.
+    /// </summary>
+    /// <returns>Number of bytes appended to destination.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">source is larger than <see cref="MaxInputSize"/>.</exception>
+    public static int CompressHC(ReadOnlySpan<byte> source, IBufferWriter<byte> destination, int level = HCDefaultLevel,
+        bool favorDecompressionSpeed = false)
+    {
+        Span<byte> span = GetCompressSpan(source, destination);
+        int size = CompressHC(source, span, level, favorDecompressionSpeed);
+        destination.Advance(size);
+        return size;
+    }
+
+    /// <summary>
+    /// Decompresses a full LZ4 block (LZ4_decompress_safe()), appending its content to <paramref name="destination"/> :
+    /// the writer is asked for <paramref name="maxDecompressedSize"/> bytes, and advanced only on success.
+    /// </summary>
+    /// <returns>Number of bytes appended to destination, or a negative value as
+    /// <see cref="Decompress(ReadOnlySpan{byte}, Span{byte})"/> (nothing appended).</returns>
+    public static int Decompress(ReadOnlySpan<byte> source, IBufferWriter<byte> destination, int maxDecompressedSize)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxDecompressedSize);
+        int size = Decompress(source, BufferWriterHelper.GetSpan(destination, maxDecompressedSize).Slice(0, maxDecompressedSize));
+        if (size > 0)
+        {
+            destination.Advance(size);
+        }
+
+        return size;
+    }
+
+    private static Span<byte> GetCompressSpan(ReadOnlySpan<byte> source, IBufferWriter<byte> destination)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(source.Length, MaxInputSize, nameof(source));
+        return BufferWriterHelper.GetSpan(destination, CompressBound(source.Length));
     }
 
     /// <summary>Convenience helper : compresses into a new array of the exact compressed size.</summary>

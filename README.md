@@ -50,6 +50,29 @@ LZ4FrameInfo info = LZ4Frame.GetFrameInfo(frame);            // header : content
 Frame decompression throws `InvalidDataException` on invalid input: truncated or corrupted frames, checksum mismatches,
 or a wrong content size. It checks everything the native `LZ4F_decompress()` checks.
 
+### Buffer writers
+
+Every one-shot method also has an overload that appends to an `IBufferWriter<byte>` (`ArrayBufferWriter`, `PipeWriter`...):
+
+```csharp
+var writer = new ArrayBufferWriter<byte>();
+int  size  = LZ4Frame.Compress(src, writer, options);       // same frame as the span overload
+long n     = LZ4Frame.Decompress(frame, writer);            // all frames, appended
+int  sizeB = LZ4Codec.Compress(src, writer);                // also CompressHC(src, writer, level)
+int  m     = LZ4Codec.Decompress(block, writer, maxSize);   // < 0 on error, nothing appended
+```
+
+- **Frame compression:** written block by block. The writer is asked for at most a block size plus 8 bytes at a time, not
+  for the whole frame.
+- **Frame decompression:**
+  - With a content size in the header, a frame is decoded in place into one span of that size, and committed once it is
+    checked. A size that the input can't produce (over 255 bytes per input byte) is never requested.
+  - Frames of independent blocks without a content size are decoded in place, block by block.
+  - Linked blocks without a content size are decoded into a pooled buffer holding their 64 KB history, then copied to the
+    writer. This copy costs about 13% on compressible data.
+  - On an error, data from the frames before it (and blocks of a frame without content size) stays in the writer.
+- **Block methods:** ask for the whole bound (`CompressBound`, or `maxSize` to decompress).
+
 ### Streams
 
 ```csharp
@@ -193,8 +216,14 @@ Each test compares managed and native results:
 - **Decoder stream**: native frames of every profile read in random sizes, concatenated, skippable and empty frames
   (async), and 640 corrupted frames, which must fail exactly when native fails.
 - **XXH32**: the incremental state against one-shot hashing, over random splits.
+- **Buffer writers**: a strict writer gives exactly the requested size and wipes memory once it is committed. Through it:
+  - frames of every profile must be byte-identical to native, with no request above a block size plus 8 bytes;
+  - native frames of every decoding mode (known size, independent, linked) must decode as native, also concatenated with
+    skippable frames, and so must 1,200 corrupted frames. A 3 MB input slides the linked-block window;
+  - wrong content sizes (up to 2^64 - 1) must fail without large requests;
+  - the block overloads must match the span overloads.
 
-All 124 tests pass.
+All 153 tests pass.
 
 ## Benchmark results
 
