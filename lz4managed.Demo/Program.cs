@@ -1,12 +1,10 @@
 using System.Globalization;
-using System.Net;
+using System.IO.Compression;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using LZ4Managed;
 using LZ4Managed.Internal;
 using MessagePack;
-
-const int trainingCount = 100;
-const int evaluationCount = 1_000;
 
 if (args is ["--help" or "-h"])
 {
@@ -15,7 +13,13 @@ if (args is ["--help" or "-h"])
 }
 
 int seed = Random.Shared.Next();
-if (args.Length > 1 || (args.Length == 1 && !int.TryParse(args[0], CultureInfo.InvariantCulture, out seed)))
+int trainingCount = 100;
+int evaluationCount = 1_000;
+if (args.Length is not (0 or 1 or 3) ||
+    (args.Length > 0 && !int.TryParse(args[0], CultureInfo.InvariantCulture, out seed)) ||
+    (args.Length == 3 && (!int.TryParse(args[1], CultureInfo.InvariantCulture, out trainingCount) ||
+                         !int.TryParse(args[2], CultureInfo.InvariantCulture, out evaluationCount))) ||
+    trainingCount <= 0 || evaluationCount <= 0 || trainingCount > int.MaxValue - evaluationCount)
 {
     PrintUsage(Console.Error);
     return 2;
@@ -23,11 +27,13 @@ if (args.Length > 1 || (args.Length == 1 && !int.TryParse(args[0], CultureInfo.I
 
 var random = new Random(seed);
 int since = random.Next(100_000_000, 900_000_000);
-Console.WriteLine($"Downloading {trainingCount + evaluationCount:N0} public GitHub repositories after ID {since} (seed {seed}).");
+int totalCount = trainingCount + evaluationCount;
+Console.WriteLine($"Downloading {totalCount:N0} public GitHub repositories after ID {since} (seed {seed}).");
 
 try
 {
-    Repository[] repositories = await DownloadRepositoriesAsync(since, trainingCount + evaluationCount);
+    (Repository[] repositories, long httpBodyBytes, long decodedBodyBytes, int pageCount) =
+        await DownloadRepositoriesAsync(since, totalCount);
     random.Shuffle(repositories);
 
     var samples = new ReadOnlyMemory<byte>[trainingCount];
@@ -64,11 +70,15 @@ try
         dictionaryLz4Bytes += frame.Length;
     }
 
+    // Estimate the held-out share from the full HTTP bodies, including any unused objects on the last page.
+    long estimatedHttpBodyBytes = (long)Math.Round(httpBodyBytes * ((double)jsonBytes / decodedBodyBytes));
+    Console.WriteLine($"GitHub sent {httpBodyBytes:N0} encoded body bytes across {pageCount:N0} pages ({decodedBodyBytes:N0} before compression).");
     Console.WriteLine($"Trained a {dictionary.Content.Length:N0}-byte dictionary on {trainingCount:N0} repositories.");
     Console.WriteLine($"Verified dictionary-compressed round trips for all {evaluationCount:N0} held-out repositories.");
     Console.WriteLine();
     Console.WriteLine($"{"Representation",-37} {"Total bytes",13} {"Bytes/item",12} {"% of JSON",11}");
     PrintSize("GitHub JSON", jsonBytes, jsonBytes, evaluationCount);
+    PrintSize("GitHub encoded body (estimated)", estimatedHttpBodyBytes, jsonBytes, evaluationCount);
     PrintSize("MessagePack", messagePackBytes, jsonBytes, evaluationCount);
     PrintSize("MessagePack + LZ4", lz4Bytes, jsonBytes, evaluationCount);
     PrintSize("MessagePack + LZ4 with dictionary", dictionaryLz4Bytes, jsonBytes, evaluationCount);
@@ -82,40 +92,73 @@ catch (Exception exception) when (exception is HttpRequestException or TaskCance
 }
 
 static void PrintUsage(TextWriter output) =>
-    output.WriteLine("Usage: dotnet run --project lz4managed.Demo -c Release -- [seed]");
+    output.WriteLine("Usage: dotnet run --project lz4managed.Demo -c Release -- [seed [training-count evaluation-count]]");
 
 static void PrintSize(string label, long bytes, long jsonBytes, int count) =>
     Console.WriteLine($"{label,-37} {bytes,13:N0} {(double)bytes / count,12:N1} {(double)bytes / jsonBytes,11:P2}");
 
-static async Task<Repository[]> DownloadRepositoriesAsync(int since, int count)
+static async Task<(Repository[] Repositories, long HttpBodyBytes, long DecodedBodyBytes, int PageCount)>
+    DownloadRepositoriesAsync(int since, int count)
 {
-    using var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.All })
-    {
-        Timeout = TimeSpan.FromSeconds(30),
-    };
+    using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
     client.DefaultRequestHeaders.UserAgent.ParseAdd("lz4managed-demo/1.0");
     client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+    client.DefaultRequestHeaders.AcceptEncoding.ParseAdd("gzip");
     client.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
+    string? token = Environment.GetEnvironmentVariable("GH_TOKEN") ?? Environment.GetEnvironmentVariable("GITHUB_TOKEN");
+    if (!string.IsNullOrWhiteSpace(token))
+    {
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+    }
 
     var repositories = new List<Repository>(count);
     var seenIds = new HashSet<long>();
     var visitedPages = new HashSet<Uri>();
+    long httpBodyBytes = 0;
+    long decodedBodyBytes = 0;
     Uri? nextPage = new($"https://api.github.com/repositories?since={since}&per_page=100");
     while (nextPage is not null && visitedPages.Add(nextPage))
     {
         using HttpResponseMessage response = await client.GetAsync(nextPage);
         response.EnsureSuccessStatusCode();
-        byte[] json = await response.Content.ReadAsByteArrayAsync();
-        AddRepositories(json, repositories, seenIds, count);
+        byte[] body = await response.Content.ReadAsByteArrayAsync();
+        httpBodyBytes += body.Length;
+        ReadOnlyMemory<byte> json = await DecodeResponseAsync(body, response.Content.Headers.ContentEncoding);
+        decodedBodyBytes += json.Length;
+        int previousCount = repositories.Count;
+        AddRepositories(json.Span, repositories, seenIds, count);
+        if (repositories.Count / 10_000 > previousCount / 10_000)
+        {
+            Console.WriteLine($"Downloaded {repositories.Count:N0} of {count:N0} repositories.");
+        }
+
         if (repositories.Count == count)
         {
-            return repositories.ToArray();
+            return (repositories.ToArray(), httpBodyBytes, decodedBodyBytes, visitedPages.Count);
         }
 
         nextPage = GetNextPage(response);
     }
 
     throw new InvalidDataException($"GitHub pagination returned only {repositories.Count:N0} of {count:N0} unique repositories.");
+}
+
+static async Task<ReadOnlyMemory<byte>> DecodeResponseAsync(byte[] body, ICollection<string> contentEncoding)
+{
+    if (contentEncoding.Count == 0)
+    {
+        return body;
+    }
+
+    if (contentEncoding.Count != 1 || !string.Equals(contentEncoding.Single(), "gzip", StringComparison.OrdinalIgnoreCase))
+    {
+        throw new InvalidDataException($"Unexpected GitHub content encoding: {string.Join(", ", contentEncoding)}.");
+    }
+
+    using var gzip = new GZipStream(new MemoryStream(body), CompressionMode.Decompress);
+    using var json = new MemoryStream();
+    await gzip.CopyToAsync(json);
+    return json.GetBuffer().AsMemory(0, (int)json.Length);
 }
 
 static void AddRepositories(ReadOnlySpan<byte> json, List<Repository> repositories, HashSet<long> seenIds, int count)

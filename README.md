@@ -263,17 +263,22 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 
 ```sh
 dotnet run --project lz4managed.Demo -c Release -- 42
+dotnet run --project lz4managed.Demo -c Release -- 42 10000 100000
 ```
 
-The demo uses the seed to choose a starting repository ID and shuffle 1,100 distinct records from
+The demo uses the seed to choose a starting repository ID and shuffle distinct records from
 [GitHub's public repositories endpoint](https://docs.github.com/en/rest/repos/repos#list-public-repositories).
-Omit the seed for a new sample. The demo uses the live API without authentication.
+Omit the seed for a new sample. The default split is 100 training records and 1,000 held-out records.
+The second command downloads 1,100 pages. Set `GH_TOKEN` or `GITHUB_TOKEN` for an authenticated run with
+sufficient [GitHub API quota](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
 
-It converts each complete repository object to MessagePack, trains a FastCover dictionary on 100 records,
-and verifies that the remaining 1,000 round-trip through dictionary-compressed LZ4 frames.
+It converts each complete repository object to MessagePack, trains a FastCover dictionary on the training split,
+and verifies that every held-out record round-trips through a dictionary-compressed LZ4 frame.
 The table compares the original UTF-8 JSON object bytes, plain MessagePack, and one LZ4 frame per item
-with and without the dictionary. JSON totals exclude the surrounding page arrays and HTTP overhead.
-The final row adds the one-time cost of sending the dictionary.
+with and without the dictionary. JSON object totals exclude the surrounding page arrays.
+The demo also measures the gzip-encoded HTTP response bodies and estimates the held-out share using its fraction
+of the decoded body bytes. All totals exclude HTTP headers and transport overhead. The final row adds the one-time
+cost of sending the dictionary.
 
 ## Build, test, benchmark
 
