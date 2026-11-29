@@ -114,8 +114,8 @@ public sealed class LZ4FrameDecompressor : IDisposable
     /// <see cref="OperationStatus.Done"/> : a frame (or skippable frame) ends at <paramref name="bytesConsumed"/>, its output
     /// all delivered ; the rest of source is the next frame.
     /// <see cref="OperationStatus.NeedMoreData"/> : all of source is consumed, and its output delivered.
-    /// <see cref="OperationStatus.DestinationTooSmall"/> : output is pending : call again with a new destination and the rest
-    /// of source.
+    /// <see cref="OperationStatus.DestinationTooSmall"/> : more output space is needed. Call again with a new destination
+    /// and the unconsumed source.
     /// </returns>
     /// <exception cref="InvalidDataException">The input is not valid LZ4 frames, or its content is larger than the limit.</exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
@@ -309,6 +309,14 @@ public sealed class LZ4FrameDecompressor : IDisposable
                     ReadOnlySpan<byte> data;
                     if (_blockFill == 0 && source.Length - consumed >= _blockNeeded)
                     {
+                        // Leave the next independent block available to decode directly into a fresh destination.
+                        // An empty block or an exhausted output limit still needs to be checked in this call.
+                        if (written > 0 && written == destination.Length && _header.Independent
+                            && _totalOut < _maxDecompressedSize && BlockCanProduceOutput())
+                        {
+                            return OperationStatus.DestinationTooSmall;
+                        }
+
                         data = source.Slice(consumed, _blockNeeded);   // received whole : decoded in place
                         consumed += _blockNeeded;
                     }
@@ -359,6 +367,9 @@ public sealed class LZ4FrameDecompressor : IDisposable
             }
         }
     }
+
+    private bool BlockCanProduceOutput() =>
+        _blockSize > 1 || (_blockSize == 1 && (_blockHeader & BlockUncompressedFlag) != 0);
 
     /// <summary>
     /// Gathers input into <see cref="_small"/> up to <paramref name="needed"/> bytes : true once there (or beyond : the

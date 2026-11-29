@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using LZ4Managed.Reference;
 using Xunit;
 using Xunit.Abstractions;
@@ -236,6 +237,60 @@ public class DecompressorTests(ITestOutputHelper output)
         var writer = new ArrayBufferWriter<byte>();
         Assert.Equal(source.Length - written, decompressor.Decompress(frame.AsSpan(consumed), writer));
         Assert.True(source.AsSpan(written).SequenceEqual(writer.WrittenSpan));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FullDestination_LeavesNextIndependentBlockForTheNextCall(bool compressible)
+    {
+        const int blockSize = 64 * 1024;
+        byte[] source = compressible ? TestData.Repetitive(2 * blockSize, 3) : TestData.Random(2 * blockSize, 3);
+        byte[] frame = LZ4Frame.Compress(source, new LZ4FrameOptions
+        {
+            IndependentBlocks = true,
+            BlockChecksum = true,
+            ContentChecksum = true,
+            ContentSize = true,
+        });
+        int headerSize = LZ4Frame.GetFrameInfo(frame).HeaderSize;
+        uint blockHeader = BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(headerSize));
+        Assert.Equal(compressible, (blockHeader & 0x80000000U) == 0);
+        int nextPayloadOffset = headerSize + (int)(blockHeader & 0x7FFFFFFFU) + 3 * sizeof(uint);
+        byte[] destination = new byte[blockSize];
+        using var decompressor = new LZ4FrameDecompressor(maxDecompressedSize: source.Length);
+
+        Assert.Equal(OperationStatus.DestinationTooSmall, decompressor.Decompress(frame, destination, out int consumed, out int written));
+        Assert.Equal(nextPayloadOffset, consumed);
+        Assert.Equal(blockSize, written);
+        Assert.Equal(blockSize, decompressor.TotalDecompressed);
+        Assert.True(source.AsSpan(0, blockSize).SequenceEqual(destination));
+
+        Assert.Equal(OperationStatus.Done, decompressor.Decompress(frame.AsSpan(consumed), destination, out int tailConsumed, out written));
+        Assert.Equal(frame.Length - consumed, tailConsumed);
+        Assert.Equal(blockSize, written);
+        Assert.True(source.AsSpan(blockSize).SequenceEqual(destination));
+
+        decompressor.Reset();
+        frame[^1] ^= 1;
+        Assert.Throws<InvalidDataException>(() => decompressor.Decompress(frame, new byte[source.Length], out _, out _));
+    }
+
+    [Fact]
+    public void FullDestination_StillProcessesEmptyBlocksAndFooter()
+    {
+        byte[] source = TestData.Text(4096, 2);
+        byte[] frame = LZ4Frame.Compress(source, new LZ4FrameOptions { IndependentBlocks = true, ContentChecksum = true });
+        byte[] emptyBlocks = [0, 0, 0, 0x80, 1, 0, 0, 0, 0]; // Empty uncompressed and compressed blocks.
+        const int footerSize = 2 * sizeof(uint);
+        byte[] input = [.. frame.AsSpan(0, frame.Length - footerSize), .. emptyBlocks, .. frame.AsSpan(frame.Length - footerSize)];
+        byte[] destination = new byte[source.Length];
+        using var decompressor = new LZ4FrameDecompressor();
+
+        Assert.Equal(OperationStatus.Done, decompressor.Decompress(input, destination, out int consumed, out int written));
+        Assert.Equal(input.Length, consumed);
+        Assert.Equal(source.Length, written);
+        Assert.Equal(source, destination);
     }
 
     [Fact]
