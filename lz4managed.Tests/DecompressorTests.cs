@@ -222,6 +222,23 @@ public class DecompressorTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void Writer_CanDrainOutputPendingAfterASpanCall()
+    {
+        byte[] source = TestData.Text(100_000, 4);
+        byte[] frame = LZ4Frame.Compress(source);
+        byte[] prefix = new byte[13];
+        using var decompressor = new LZ4FrameDecompressor();
+
+        Assert.Equal(OperationStatus.DestinationTooSmall, decompressor.Decompress(frame, prefix, out int consumed, out int written));
+        Assert.Equal(prefix.Length, written);
+        Assert.True(source.AsSpan(0, written).SequenceEqual(prefix));
+
+        var writer = new ArrayBufferWriter<byte>();
+        Assert.Equal(source.Length - written, decompressor.Decompress(frame.AsSpan(consumed), writer));
+        Assert.True(source.AsSpan(written).SequenceEqual(writer.WrittenSpan));
+    }
+
+    [Fact]
     public void FrameInfo_And_Progress()
     {
         byte[] frame = LZ4Native.CompressFrameToArray(TestData.Text(100_000, 1), new LZ4FrameOptions { ContentSize = true });

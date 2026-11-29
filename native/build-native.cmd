@@ -10,6 +10,7 @@ setlocal
 if not defined LZ4_ARCH set LZ4_ARCH=AVX2
 set ROOT=%~dp0..
 set OUT=%~dp0bin
+if not "%~1"=="" set "OUT=%~1"
 if not exist "%OUT%" mkdir "%OUT%"
 
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -21,7 +22,7 @@ if not defined VSDIR (
 )
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
 
-pushd "%OUT%"
+pushd "%OUT%" || exit /b 1
 echo building lz4native.dll with /arch:%LZ4_ARCH%
 cl /nologo /O2 /GL /arch:%LZ4_ARCH% /DNDEBUG /DLZ4_DLL_EXPORT=1 /DLZ4_PUBLISH_STATIC_FUNCTIONS /W3 /LD ^
    "%ROOT%\lz4\lib\lz4.c" "%ROOT%\lz4\lib\lz4hc.c" "%ROOT%\lz4\lib\lz4frame.c" "%ROOT%\lz4\lib\xxhash.c" ^

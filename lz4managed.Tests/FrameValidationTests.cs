@@ -327,6 +327,24 @@ public class FrameValidationTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ArrayDecompress_LimitAppliesAcrossFrames()
+    {
+        byte[] first = [1, 2, 3];
+        byte[] second = TestData.Repetitive(150_000, 10);
+        byte[] frames =
+        [
+            .. LZ4Frame.Compress(first, new LZ4FrameOptions { ContentSize = true }),
+            .. LZ4Frame.Compress(second, new LZ4FrameOptions { ContentChecksum = true }),
+        ];
+        int length = first.Length + second.Length;
+
+        Assert.Equal([.. first, .. second], LZ4Frame.Decompress(frames, maxDecompressedSize: length));
+        Assert.Throws<InvalidDataException>(() => LZ4Frame.Decompress(frames, maxDecompressedSize: length - 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => LZ4Frame.Decompress([], maxDecompressedSize: -1));
+        Assert.Empty(LZ4Frame.Decompress(LZ4Frame.Compress([]), maxDecompressedSize: 0));
+    }
+
+    [Fact]
     public void GetFrameInfo_ReadsHeader()
     {
         byte[] src = Generate("text", 300_000, 4);

@@ -118,17 +118,12 @@ public sealed class LZ4FrameDecompressor : IDisposable
     /// <exception cref="InvalidDataException">The input is not valid LZ4 frames, or its content is larger than the limit.</exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_stage == Stage.Failed)
-        {
-            throw new InvalidOperationException("The input was invalid : call Reset() to start again.");
-        }
-
+        CheckReady();
         bytesConsumed = 0;
         bytesWritten = 0;
         try
         {
-            return Run(source, destination, ref bytesConsumed, ref bytesWritten);
+            return Run(source, destination, null, ref bytesConsumed, ref bytesWritten);
         }
         catch
         {
@@ -146,19 +141,34 @@ public sealed class LZ4FrameDecompressor : IDisposable
     public long Decompress(ReadOnlySpan<byte> source, IBufferWriter<byte> destination)
     {
         ArgumentNullException.ThrowIfNull(destination);
-        long total = 0;
-        while (true)
+        CheckReady();
+        long deliveredBefore = Delivered;
+        int consumed = 0;
+        int spanWritten = 0;
+        try
         {
-            // room for a block : independent blocks are then decoded in place
-            int hint = _maxBlockSize > 0 ? _maxBlockSize : HistorySize;
-            OperationStatus status = Decompress(source, destination.GetSpan(hint), out int consumed, out int written);
-            destination.Advance(written);
-            total += written;
-            source = source.Slice(consumed);
-            if (status == OperationStatus.NeedMoreData)
+            while (Run(source, default, destination, ref consumed, ref spanWritten) == OperationStatus.Done)
             {
-                return total;
+                // A complete frame ends the current run. Continue with the next frame in the same input.
             }
+
+            return Delivered - deliveredBefore;
+        }
+        catch
+        {
+            _stage = Stage.Failed;
+            throw;
+        }
+    }
+
+    private long Delivered => _totalOut - (_outputEnd - _pendingStart);
+
+    private void CheckReady()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_stage == Stage.Failed)
+        {
+            throw new InvalidOperationException("Decoding failed. Call Reset() to start again.");
         }
     }
 
@@ -184,20 +194,31 @@ public sealed class LZ4FrameDecompressor : IDisposable
 
     // ------------------------------------------------------------------ state machine
 
-    private OperationStatus Run(ReadOnlySpan<byte> source, Span<byte> destination, ref int consumed, ref int written)
+    private OperationStatus Run(ReadOnlySpan<byte> source, Span<byte> destination, IBufferWriter<byte>? writer,
+        ref int consumed, ref int written)
     {
         while (true)
         {
             // output first : nothing else progresses while some is pending
             if (_pendingStart < _outputEnd)
             {
-                int n = Math.Min(_outputEnd - _pendingStart, destination.Length - written);
-                _output.AsSpan(_pendingStart, n).CopyTo(destination.Slice(written));
-                written += n;
-                _pendingStart += n;
-                if (_pendingStart < _outputEnd)
+                ReadOnlySpan<byte> pending = _output.AsSpan(_pendingStart, _outputEnd - _pendingStart);
+                if (writer is not null)
                 {
-                    return OperationStatus.DestinationTooSmall;
+                    pending.CopyTo(BufferWriterHelper.GetSpan(writer, pending.Length));
+                    writer.Advance(pending.Length);
+                    _pendingStart = _outputEnd;
+                }
+                else
+                {
+                    int n = Math.Min(pending.Length, destination.Length - written);
+                    pending.Slice(0, n).CopyTo(destination.Slice(written));
+                    written += n;
+                    _pendingStart += n;
+                    if (_pendingStart < _outputEnd)
+                    {
+                        return OperationStatus.DestinationTooSmall;
+                    }
                 }
             }
 
@@ -290,13 +311,18 @@ public sealed class LZ4FrameDecompressor : IDisposable
                     }
                     else
                     {
+                        int n = Math.Min(_blockNeeded - _blockFill, source.Length - consumed);
+                        if (n == 0)
+                        {
+                            return OperationStatus.NeedMoreData;
+                        }
+
                         if (_block.Length < _blockNeeded)
                         {
                             Return(ref _block);
                             _block = ArrayPool<byte>.Shared.Rent(_maxBlockSize + BlockChecksumSize);
                         }
 
-                        int n = Math.Min(_blockNeeded - _blockFill, source.Length - consumed);
                         source.Slice(consumed, n).CopyTo(_block.AsSpan(_blockFill));
                         consumed += n;
                         _blockFill += n;
@@ -308,7 +334,7 @@ public sealed class LZ4FrameDecompressor : IDisposable
                         data = _block.AsSpan(0, _blockNeeded);
                     }
 
-                    DecodeBlock(data, destination, ref written);
+                    DecodeBlock(data, destination, writer, ref written);
                     _stage = Stage.BlockHeader;
                     break;
                 }
@@ -406,7 +432,7 @@ public sealed class LZ4FrameDecompressor : IDisposable
     /// Decodes the block <paramref name="data"/> (with its checksum) : into destination if possible (independent blocks,
     /// room for a block), otherwise into the history buffer, as pending output.
     /// </summary>
-    private void DecodeBlock(ReadOnlySpan<byte> data, Span<byte> destination, ref int written)
+    private void DecodeBlock(ReadOnlySpan<byte> data, Span<byte> destination, IBufferWriter<byte>? writer, ref int written)
     {
         ReadOnlySpan<byte> block = data.Slice(0, _blockSize);
         if (_header.BlockChecksum && XxHash32.HashToUInt32(block, 0) != BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(_blockSize)))
@@ -416,13 +442,8 @@ public sealed class LZ4FrameDecompressor : IDisposable
 
         long room = _maxDecompressedSize - _totalOut;
         int capacity = (int)Math.Min(_maxBlockSize, room);
-        bool direct = _header.Independent && destination.Length - written >= capacity;
-        int pos = direct ? 0 : PrepareOutput(capacity);
-        Span<byte> target = direct ? destination.Slice(written, capacity) : _output.AsSpan(pos, capacity);
-        int prefixSize = _header.Independent ? 0 : pos;
-
-        int decoded;
-        if ((_blockHeader & BlockUncompressedFlag) != 0)
+        bool uncompressed = (_blockHeader & BlockUncompressedFlag) != 0;
+        if (uncompressed)
         {
             if (_header.ContentSize != 0 && (ulong)_blockSize > _remaining)
             {
@@ -434,6 +455,17 @@ public sealed class LZ4FrameDecompressor : IDisposable
                 throw Error(LZ4FrameStatus.ContentTooLarge);   // a block size fits : only the limit can be smaller
             }
 
+            capacity = _blockSize;
+        }
+
+        bool direct = _header.Independent && (writer is not null || destination.Length - written >= capacity);
+        int pos = direct ? 0 : PrepareOutput(capacity);
+        Span<byte> target = direct ? GetDirectTarget(destination, writer, written, capacity) : _output.AsSpan(pos, capacity);
+        int prefixSize = _header.Independent ? 0 : pos;
+
+        int decoded;
+        if (uncompressed)
+        {
             block.CopyTo(target);
             decoded = _blockSize;
         }
@@ -466,13 +498,30 @@ public sealed class LZ4FrameDecompressor : IDisposable
         _totalOut += decoded;
         if (direct)
         {
-            written += decoded;
+            if (writer is null)
+            {
+                written += decoded;
+            }
+            else if (decoded > 0)
+            {
+                writer.Advance(decoded);
+            }
         }
         else
         {
             _pendingStart = pos;
             _outputEnd = pos + decoded;
         }
+    }
+
+    private static Span<byte> GetDirectTarget(Span<byte> destination, IBufferWriter<byte>? writer, int written, int capacity)
+    {
+        if (writer is null)
+        {
+            return destination.Slice(written, capacity);
+        }
+
+        return capacity == 0 ? default : BufferWriterHelper.GetSpan(writer, capacity).Slice(0, capacity);
     }
 
     /// <summary>

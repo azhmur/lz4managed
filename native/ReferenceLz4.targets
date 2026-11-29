@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <LZ4_ARCH Condition="'$(LZ4_ARCH)' == ''">AVX2</LZ4_ARCH>
+    <_ReferenceLz4Project>$(MSBuildThisFileDirectory)lz4native.proj</_ReferenceLz4Project>
+    <_ReferenceLz4Directory>$(MSBuildThisFileDirectory)bin\$(Configuration)\$(LZ4_ARCH)</_ReferenceLz4Directory>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(_ReferenceLz4Directory)\lz4native.dll" Link="lz4native.dll" CopyToOutputDirectory="IfDifferent" />
+    <UpToDateCheckInput Include="$(_ReferenceLz4Project);$(MSBuildThisFileDirectory)build-native.cmd;$(MSBuildThisFileDirectory)..\lz4\lib\*.c;$(MSBuildThisFileDirectory)..\lz4\lib\*.h" />
+  </ItemGroup>
+
+  <Target Name="BuildReferenceLz4" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="$(_ReferenceLz4Project)" Targets="Build" BuildInParallel="true"
+             Properties="LZ4_ARCH=$(LZ4_ARCH);NativeOutputDirectory=$(_ReferenceLz4Directory)"
+             RemoveProperties="Platform;TargetFramework;RuntimeIdentifier;SelfContained" />
+  </Target>
+</Project>

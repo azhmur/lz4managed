@@ -120,10 +120,14 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer, long max
             return LZ4FrameStatus.ContentTooLarge;   // refused before decoding, or allocating, anything
         }
 
-        // a block can't decode more than 255 bytes per input byte : a larger content size is wrong, so the frame is decoded
-        // by blocks, which detects it without allocating that size
-        if (header.ContentSize != 0 && header.ContentSize <= (ulong)Array.MaxLength
-            && header.ContentSize <= 256UL * (ulong)frameInputSize)
+        // Even match length extensions can add at most 255 bytes of output per input byte.
+        // The bound includes all input left, so it also holds when more frames follow this one.
+        if (header.ContentSize > 256UL * (ulong)frameInputSize)
+        {
+            return LZ4FrameStatus.FrameSizeWrong;
+        }
+
+        if (header.ContentSize != 0 && header.ContentSize <= (ulong)Array.MaxLength)
         {
             _mode = Mode.Whole;
             int size = (int)header.ContentSize;
@@ -154,7 +158,7 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer, long max
             case Mode.Direct:
                 prefixSize = 0;
                 int capacity = BlockCapacity;
-                _target = GetSpan(_writer, Math.Max(capacity, 1)).Slice(0, capacity);
+                _target = capacity == 0 ? default : GetSpan(_writer, capacity).Slice(0, capacity);
                 return _target;
             default:
                 // room for several blocks after the history : it is moved back to the start only when the window is full
@@ -242,6 +246,48 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer, long max
     }
 
     private static Span<byte> GetSpan(IBufferWriter<byte> writer, int size) => BufferWriterHelper.GetSpan(writer, size);
+}
+
+/// <summary>Grows the output as needed and returns the backing array when the decoded content fills it.</summary>
+internal sealed class ArrayFrameWriter(int limit) : IBufferWriter<byte>
+{
+    private byte[] _buffer = [];
+    private int _written;
+
+    public void Advance(int count) => _written += count;
+
+    public Memory<byte> GetMemory(int sizeHint = 0)
+    {
+        EnsureCapacity(sizeHint);
+        return _buffer.AsMemory(_written);
+    }
+
+    public Span<byte> GetSpan(int sizeHint = 0)
+    {
+        EnsureCapacity(sizeHint);
+        return _buffer.AsSpan(_written);
+    }
+
+    public byte[] ToArray() => _written == _buffer.Length ? _buffer : _buffer.AsSpan(0, _written).ToArray();
+
+    private void EnsureCapacity(int sizeHint)
+    {
+        long needed = (long)_written + Math.Max(sizeHint, 1);
+        if (needed <= _buffer.Length)
+        {
+            return;
+        }
+
+        if (needed > limit)
+        {
+            throw LZ4Frame.Error(LZ4FrameStatus.ContentTooLarge);
+        }
+
+        int capacity = (int)Math.Min(limit, Math.Max(needed, 2L * _buffer.Length));
+        byte[] buffer = GC.AllocateUninitializedArray<byte>(capacity);
+        _buffer.AsSpan(0, _written).CopyTo(buffer);
+        _buffer = buffer;
+    }
 }
 
 internal static class BufferWriterHelper

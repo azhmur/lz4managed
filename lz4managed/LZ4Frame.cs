@@ -201,34 +201,22 @@ public static class LZ4Frame
 
     /// <summary>
     /// Decompresses all frames of <paramref name="source"/> into a new array.
-    /// The content size stored in the first frame header, if any, sizes the output ; otherwise it grows as needed.
     /// </summary>
     /// <exception cref="InvalidDataException">The input is not valid LZ4 frames.</exception>
-    public static byte[] Decompress(ReadOnlySpan<byte> source, LZ4Dictionary? dictionary = null)
+    public static byte[] Decompress(ReadOnlySpan<byte> source, LZ4Dictionary? dictionary = null) =>
+        Decompress(source, Array.MaxLength, dictionary);
+
+    /// <summary>Decompresses all frames of <paramref name="source"/> into a new array with a size limit.</summary>
+    /// <param name="maxDecompressedSize">Maximum total output size in bytes, across all frames.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxDecompressedSize"/> is negative.</exception>
+    /// <exception cref="InvalidDataException">The input is invalid or its output exceeds the limit or array size.</exception>
+    public static byte[] Decompress(ReadOnlySpan<byte> source, int maxDecompressedSize, LZ4Dictionary? dictionary = null)
     {
-        long capacity = Math.Max(64 * 1024, 4L * source.Length);
-        if (source.Length >= 4 && LZ4FrameDecoder.DecodeHeader(source, out LZ4FrameDecoder.Header header) == LZ4FrameStatus.Ok
-            && header.HasContentSize && header.ContentSize != 0)
-        {
-            capacity = (long)Math.Min(header.ContentSize, (ulong)Array.MaxLength);
-        }
-
-        while (true)
-        {
-            byte[] buffer = GC.AllocateUninitializedArray<byte>((int)Math.Min(capacity, Array.MaxLength));
-            LZ4FrameStatus status = LZ4FrameDecoder.Decode(source, buffer, out int written, DictionarySpan(dictionary));
-            if (status == LZ4FrameStatus.Ok)
-            {
-                return written == buffer.Length ? buffer : buffer.AsSpan(0, written).ToArray();
-            }
-
-            if (status != LZ4FrameStatus.DestinationTooSmall || buffer.Length == Array.MaxLength)
-            {
-                ThrowIfError(status == LZ4FrameStatus.DestinationTooSmall ? LZ4FrameStatus.FrameSizeWrong : status);
-            }
-
-            capacity = 2 * (long)buffer.Length;
-        }
+        ArgumentOutOfRangeException.ThrowIfNegative(maxDecompressedSize);
+        int limit = Math.Min(maxDecompressedSize, Array.MaxLength);
+        var writer = new ArrayFrameWriter(limit);
+        Decompress(source, writer, limit, dictionary);
+        return writer.ToArray();
     }
 
     /// <summary>Reads the header of the LZ4 frame at the start of <paramref name="source"/> (LZ4F_getFrameInfo()).</summary>

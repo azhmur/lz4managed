@@ -18,6 +18,7 @@ namespace LZ4Managed;
 /// to the constructor ; closing the stream throws if the written size differs.</para>
 /// <para>The frame is built by an <see cref="LZ4FrameCompressor"/>, which writes into spans : use it directly for
 /// destinations other than streams.</para>
+/// <para>If a write to the underlying stream fails or is canceled, the frame is abandoned and the encoder must be disposed.</para>
 /// </remarks>
 public sealed class LZ4FrameEncoderStream : Stream
 {
@@ -26,6 +27,7 @@ public sealed class LZ4FrameEncoderStream : Stream
     private readonly LZ4FrameCompressor _compressor;
     private byte[] _outBuffer = [];   // rented when the compressor first has output
     private bool _disposed;
+    private bool _failed;
 
     /// <summary>Creates a stream compressing into <paramref name="output"/>.</summary>
     /// <param name="output">Stream receiving the frame.</param>
@@ -50,7 +52,7 @@ public sealed class LZ4FrameEncoderStream : Stream
 
     public override bool CanSeek => false;
 
-    public override bool CanWrite => !_disposed;
+    public override bool CanWrite => !_disposed && !_failed;
 
     public override long Length => throw new NotSupportedException();
 
@@ -74,14 +76,22 @@ public sealed class LZ4FrameEncoderStream : Stream
 
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckWritable();
         bool more;
         do
         {
             more = Step(ref buffer, isFinal: false, out int written);
             if (written > 0)
             {
-                _output.Write(_outBuffer, 0, written);
+                try
+                {
+                    _output.Write(_outBuffer, 0, written);
+                }
+                catch
+                {
+                    _failed = true;
+                    throw;
+                }
             }
         }
         while (more);
@@ -97,7 +107,8 @@ public sealed class LZ4FrameEncoderStream : Stream
 
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckWritable();
+        cancellationToken.ThrowIfCancellationRequested();
         bool more;
         do
         {
@@ -106,7 +117,15 @@ public sealed class LZ4FrameEncoderStream : Stream
             buffer = buffer.Slice(buffer.Length - span.Length);
             if (written > 0)
             {
-                await _output.WriteAsync(_outBuffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await _output.WriteAsync(_outBuffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    _failed = true;
+                    throw;
+                }
             }
         }
         while (more);
@@ -115,14 +134,23 @@ public sealed class LZ4FrameEncoderStream : Stream
     /// <summary>Flushes the underlying stream. The block being filled is not ended (see remarks).</summary>
     public override void Flush()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckWritable();
         _output.Flush();
     }
 
     public override Task FlushAsync(CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckWritable();
         return _output.FlushAsync(cancellationToken);
+    }
+
+    private void CheckWritable()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_failed)
+        {
+            throw new InvalidOperationException("The underlying write failed. Dispose the LZ4 encoder stream.");
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -132,16 +160,19 @@ public sealed class LZ4FrameEncoderStream : Stream
             _disposed = true;
             try
             {
-                ReadOnlySpan<byte> none = default;
-                bool more;
-                do
+                if (!_failed)
                 {
-                    more = Step(ref none, isFinal: true, out int written);
-                    _output.Write(_outBuffer, 0, written);
-                }
-                while (more);
+                    ReadOnlySpan<byte> none = default;
+                    bool more;
+                    do
+                    {
+                        more = Step(ref none, isFinal: true, out int written);
+                        _output.Write(_outBuffer, 0, written);
+                    }
+                    while (more);
 
-                _output.Flush();
+                    _output.Flush();
+                }
             }
             finally
             {
@@ -163,16 +194,19 @@ public sealed class LZ4FrameEncoderStream : Stream
             _disposed = true;
             try
             {
-                bool more;
-                do
+                if (!_failed)
                 {
-                    ReadOnlySpan<byte> none = default;
-                    more = Step(ref none, isFinal: true, out int written);
-                    await _output.WriteAsync(_outBuffer.AsMemory(0, written)).ConfigureAwait(false);
-                }
-                while (more);
+                    bool more;
+                    do
+                    {
+                        ReadOnlySpan<byte> none = default;
+                        more = Step(ref none, isFinal: true, out int written);
+                        await _output.WriteAsync(_outBuffer.AsMemory(0, written)).ConfigureAwait(false);
+                    }
+                    while (more);
 
-                await _output.FlushAsync().ConfigureAwait(false);
+                    await _output.FlushAsync().ConfigureAwait(false);
+                }
             }
             finally
             {

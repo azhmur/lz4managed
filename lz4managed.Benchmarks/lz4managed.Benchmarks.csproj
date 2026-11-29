@@ -21,11 +21,8 @@
   <ItemGroup>
     <ProjectReference Include="..\lz4managed\lz4managed.csproj" />
     <Compile Include="..\shared\*.cs" Link="shared\%(Filename)%(Extension)" />
-    <None Include="..\native\bin\lz4native.dll" Link="lz4native.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <Target Name="BuildNativeLz4" BeforeTargets="BeforeBuild" Condition="!Exists('..\native\bin\lz4native.dll')">
-    <Exec Command="&quot;$(MSBuildThisFileDirectory)..\native\build-native.cmd&quot;" />
-  </Target>
+  <Import Project="..\native\ReferenceLz4.targets" />
 
 </Project>

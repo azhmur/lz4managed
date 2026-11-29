@@ -49,6 +49,31 @@ public class BufferWriterTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// A writer that hands out a span larger than requested (the contract allows it) : the decoder must be
+    /// constrained by the requested size, not by the span it gets back.
+    /// </summary>
+    private sealed class OversizedSpanWriter(int capacity) : IBufferWriter<byte>
+    {
+        private readonly byte[] _buffer = new byte[capacity];
+        private readonly List<byte> _written = [];
+        private int _advanceCount;
+
+        public byte[] WrittenData => [.. _written];
+
+        public int AdvanceCount => _advanceCount;
+
+        public Span<byte> GetSpan(int sizeHint = 0) => _buffer;
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => _buffer;
+
+        public void Advance(int count)
+        {
+            _advanceCount = count;
+            _written.AddRange(_buffer.AsSpan(0, count));
+        }
+    }
+
     private static readonly int[] s_sizes = [0, 1, 13, 1000, 65535, 65536, 65537, 200_000, 262145, (1 << 20) + 5, (4 << 20) + 3000];
 
     private static IEnumerable<byte[]> Samples(int maxSize)
@@ -275,11 +300,45 @@ public class BufferWriterTests(ITestOutputHelper output)
                 // an implausible size (more than 255 bytes per input byte) is never requested from the writer
                 var writer = new StrictWriter();
                 Assert.Throws<InvalidDataException>(() => LZ4Frame.Decompress(frame, writer));
-                Assert.True(writer.MaxRequest <= Math.Max(256L * frame.Length, 4 << 20), $"content size {size} : requested {writer.MaxRequest}");
+                if (size > 256UL * (ulong)frame.Length)
+                {
+                    Assert.Equal(0, writer.Requests);
+                }
             }
 
             Assert.Equal(src.Length, LZ4Frame.Decompress(WithContentSize(src, (ulong)src.Length, options), new StrictWriter()));
         }
+    }
+
+    [Fact]
+    public void ArrayDecompress_ImplausibleSize_IsRejectedBeforeAllocation()
+    {
+        byte[] frame = WithContentSize([1, 2, 3], 1 << 20, LZ4FrameOptions.Default);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Throws<InvalidDataException>(() => LZ4Frame.Decompress(frame));
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 256 * 1024);
+    }
+
+    [Fact]
+    public void IncrementalWriter_RequestsMemoryOnlyForOutputWithinTheLimit()
+    {
+        var writer = new StrictWriter();
+        byte[] sized = LZ4Frame.Compress([1, 2, 3], new LZ4FrameOptions { ContentSize = true });
+        using var capped = new LZ4FrameDecompressor(maxDecompressedSize: 2);
+        Assert.Equal(0, capped.Decompress(sized.AsSpan(0, 6), writer));
+        Assert.Equal(0, writer.Requests);
+        Assert.Throws<InvalidDataException>(() => capped.Decompress(sized.AsSpan(6), writer));
+        Assert.Equal(0, writer.Requests);
+
+        byte[] content = TestData.Repetitive(1000, 8);
+        byte[] frame = LZ4Frame.Compress(content, new LZ4FrameOptions { IndependentBlocks = true, BlockChecksum = true });
+        using var exact = new LZ4FrameDecompressor(maxDecompressedSize: content.Length);
+        Assert.Equal(0, exact.Decompress(frame.AsSpan(0, 12), writer));
+        Assert.Equal(0, writer.Requests);
+        Assert.Equal(content.Length, exact.Decompress(frame.AsSpan(12), writer));
+        Assert.Equal(content.Length, writer.MaxRequest);
+        Assert.Equal(content, writer.WrittenData);
     }
 
     [Fact]
@@ -338,6 +397,34 @@ public class BufferWriterTests(ITestOutputHelper output)
         Assert.True(LZ4Codec.Decompress(block[..^3], writer, src.Length) < 0);  // truncated
         Assert.Equal(0, writer.WrittenCount);
         Assert.Throws<ArgumentOutOfRangeException>(() => LZ4Codec.Decompress(block, writer, -1));
+    }
+
+    [Fact]
+    public void Block_Decompress_LargerSpanThanMaxSize_IsStillBounded()
+    {
+        foreach (byte[] src in new[] { TestData.Text(50_000, 21), TestData.Compressible(13, 22, 0.6) })
+        {
+            byte[] block = LZ4Codec.Compress(src);
+            foreach (int maxSize in new[] { src.Length + 100, src.Length, src.Length / 2, 0 })
+            {
+                var writer = new OversizedSpanWriter(1 << 20);
+                int size = LZ4Codec.Decompress(block, writer, maxSize);
+                if (maxSize >= src.Length)
+                {
+                    // success : the actual size is returned and appended, not maxDecompressedSize
+                    Assert.Equal(src.Length, size);
+                    Assert.Equal(src.Length, writer.AdvanceCount);
+                    Assert.True(src.AsSpan().SequenceEqual(writer.WrittenData), $"size={src.Length} max={maxSize}");
+                }
+                else
+                {
+                    // too small : refused and nothing appended, even though the writer handed out a bigger span
+                    Assert.Equal(-2, size);
+                    Assert.Equal(0, writer.AdvanceCount);
+                    Assert.Empty(writer.WrittenData);
+                }
+            }
+        }
     }
 
     [Fact]

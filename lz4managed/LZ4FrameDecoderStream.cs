@@ -13,8 +13,10 @@ namespace LZ4Managed;
 /// Memory use : about 1 MB for frames of 64 KB and 256 KB blocks, 3 block sizes for larger blocks (1 MB and 4 MB) ;
 /// buffers come from <see cref="System.Buffers.ArrayPool{T}.Shared"/>, and are returned to it on dispose.
 /// </summary>
-/// <remarks>Invalid input (corrupted, truncated, checksum mismatch...) throws <see cref="InvalidDataException"/>
-/// when reached : the data decoded before it has been returned already.</remarks>
+/// <remarks>
+/// Invalid input throws <see cref="InvalidDataException"/> when reached, after any data returned by earlier reads.
+/// A failure while decoding or an interruption of an underlying read leaves the decoder unusable. Dispose it before reusing the input.
+/// </remarks>
 public sealed class LZ4FrameDecoderStream : Stream
 {
     private const int HistorySize = 64 * 1024;
@@ -23,6 +25,7 @@ public sealed class LZ4FrameDecoderStream : Stream
     private readonly bool _leaveOpen;
     private bool _disposed;
     private bool _endOfInput;
+    private bool _failed;
 
     // current frame
     private bool _inFrame;
@@ -57,7 +60,7 @@ public sealed class LZ4FrameDecoderStream : Stream
         _leaveOpen = leaveOpen;
     }
 
-    public override bool CanRead => !_disposed;
+    public override bool CanRead => !_disposed && !_failed;
 
     public override bool CanSeek => false;
 
@@ -89,18 +92,26 @@ public sealed class LZ4FrameDecoderStream : Stream
 
     public override int Read(Span<byte> buffer)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckReadable();
         if (buffer.IsEmpty)
         {
             return 0;
         }
 
-        while (_readPos == _outputEnd)
+        try
         {
-            if (!DecodeNext(new SyncReader(_input)).GetAwaiter().GetResult())
+            while (_readPos == _outputEnd)
             {
-                return 0;
+                if (!DecodeNext(new SyncReader(_input)).GetAwaiter().GetResult())
+                {
+                    return 0;
+                }
             }
+        }
+        catch
+        {
+            _failed = true;
+            throw;
         }
 
         return CopyOut(buffer);
@@ -120,21 +131,39 @@ public sealed class LZ4FrameDecoderStream : Stream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        CheckReadable();
+        cancellationToken.ThrowIfCancellationRequested();
         if (buffer.IsEmpty)
         {
             return 0;
         }
 
-        while (_readPos == _outputEnd)
+        try
         {
-            if (!await DecodeNext(new AsyncReader(_input, cancellationToken)).ConfigureAwait(false))
+            while (_readPos == _outputEnd)
             {
-                return 0;
+                if (!await DecodeNext(new AsyncReader(_input, cancellationToken)).ConfigureAwait(false))
+                {
+                    return 0;
+                }
             }
+        }
+        catch
+        {
+            _failed = true;
+            throw;
         }
 
         return CopyOut(buffer.Span);
+    }
+
+    private void CheckReadable()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_failed)
+        {
+            throw new InvalidOperationException("Decoding failed. Dispose the LZ4 decoder stream.");
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -170,12 +199,13 @@ public sealed class LZ4FrameDecoderStream : Stream
     /// <summary>Replaces <paramref name="buffer"/> by a pooled one of at least <paramref name="size"/> bytes (content not kept).</summary>
     private static void Rent(ref byte[] buffer, int size)
     {
+        byte[] replacement = ArrayPool<byte>.Shared.Rent(size);
         if (buffer.Length > 0)
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
-        buffer = ArrayPool<byte>.Shared.Rent(size);
+        buffer = replacement;
     }
 
     /// <summary>Gives the buffers back to the pool.</summary>

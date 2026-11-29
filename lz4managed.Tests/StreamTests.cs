@@ -152,6 +152,48 @@ public class StreamTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task EncoderStream_PreCanceledWrite_CanBeRetried()
+    {
+        byte[] data = [1, 2, 3];
+        using var target = new MemoryStream();
+        await using (var encoder = new LZ4FrameEncoderStream(target, leaveOpen: true))
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                encoder.WriteAsync(data, new CancellationToken(canceled: true)).AsTask());
+            await encoder.WriteAsync(data);
+        }
+
+        Assert.Equal(data, LZ4Frame.Decompress(target.ToArray()));
+    }
+
+    [Fact]
+    public async Task EncoderStream_InterruptedWrite_AbandonsFrame()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var target = new InterruptedWriteStream(cancellation);
+        await using (var encoder = new LZ4FrameEncoderStream(target, leaveOpen: true))
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                encoder.WriteAsync(new byte[65537], cancellation.Token).AsTask());
+            Assert.False(encoder.CanWrite);
+            Assert.Throws<InvalidOperationException>(() => encoder.WriteByte(42));
+        }
+
+        Assert.Equal(1, target.Length);
+        Assert.True(target.CanWrite);
+    }
+
+    private sealed class InterruptedWriteStream(CancellationTokenSource cancellation) : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            WriteByte(buffer.Span[0]);
+            cancellation.Cancel();
+            return ValueTask.FromCanceled(cancellationToken);
+        }
+    }
+
+    [Fact]
     public void EncoderStream_DeclaredContentSize_IsVerified()
     {
         var options = new LZ4FrameOptions { ContentSize = true };
@@ -248,6 +290,43 @@ public class StreamTests(ITestOutputHelper output)
         Assert.True(a.Concat(b).ToArray().AsSpan().SequenceEqual(result.ToArray()));
 
         Assert.Empty(DecompressWithStream([], 1, 100));
+    }
+
+    [Fact]
+    public async Task DecoderStream_PreCanceledRead_LeavesBufferedDataAvailable()
+    {
+        await using var decoder = new LZ4FrameDecoderStream(new MemoryStream(LZ4Frame.Compress([1, 2, 3])));
+        Assert.Equal(1, decoder.ReadByte());
+        byte[] remaining = new byte[2];
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            decoder.ReadAsync(remaining, new CancellationToken(canceled: true)).AsTask());
+
+        await decoder.ReadExactlyAsync(remaining);
+        Assert.Equal([2, 3], remaining);
+    }
+
+    [Fact]
+    public async Task DecoderStream_InterruptedRead_LeavesDecoderFailed()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var source = new InterruptedReadStream(LZ4Frame.Compress([1, 2, 3]), cancellation);
+        await using var decoder = new LZ4FrameDecoderStream(source, leaveOpen: true);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            decoder.ReadAsync(new byte[3], cancellation.Token).AsTask());
+        Assert.False(decoder.CanRead);
+        Assert.Throws<InvalidOperationException>(() => decoder.ReadByte());
+        Assert.Equal(1, source.Position);
+    }
+
+    private sealed class InterruptedReadStream(byte[] data, CancellationTokenSource cancellation) : MemoryStream(data)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int count = Read(buffer.Span.Slice(0, 1));
+            cancellation.Cancel();
+            return ValueTask.FromResult(count);
+        }
     }
 
     [Fact]

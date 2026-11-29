@@ -43,12 +43,15 @@ byte[] hc    = LZ4Frame.Compress(src, new LZ4FrameOptions
 
 int written = LZ4Frame.Compress(src, dst, options);          // 0 if dst is too small ; LZ4Frame.MaxCompressedSize() bounds it
 byte[] data = LZ4Frame.Decompress(frame);                    // all frames (concatenated, skippable frames skipped)
+byte[] limited = LZ4Frame.Decompress(frame, maxDecompressedSize: 1 << 20); // cap total output at 1 MiB
 bool ok     = LZ4Frame.TryDecompress(frame, output, out int n);   // false if output is too small
 LZ4FrameInfo info = LZ4Frame.GetFrameInfo(frame);            // header : content size, block size, flags...
 ```
 
 Frame decompression throws `InvalidDataException` on invalid input: truncated or corrupted frames, checksum mismatches,
 or a wrong content size. It checks everything the native `LZ4F_decompress()` checks.
+The array overload checks declared sizes against the available input and decodes each frame once. The optional
+`maxDecompressedSize` limit applies across concatenated frames.
 
 ### Buffer writers
 
@@ -204,6 +207,8 @@ whole content, whatever the sizes of the writes:
 
 `LZ4FrameDecoderStream` decodes block by block, with the same checks as `LZ4Frame.Decompress`, and keeps 64 KB of history
 for linked blocks. Both streams support async I/O (`WriteAsync`, `ReadAsync`, `DisposeAsync`).
+An already-canceled read or write leaves the stream usable. If an underlying read or write is interrupted, dispose
+the LZ4 stream because the underlying stream may have transferred part of the frame.
 
 Both streams reuse memory: their buffers come from `ArrayPool<byte>.Shared`, and the encoder's LZ4 state (pinned hash
 tables, 16 KB fast or 336 KB HC) comes from an internal pool. Everything goes back to its pool on dispose, so dispose
@@ -251,7 +256,7 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 | `lz4managed/LZ4FrameEncoderStream.cs`, `LZ4FrameDecoderStream.cs` | frame streams |
 | `lz4managed/Internal/LZ4FrameDecoder.cs` | frame decoder, with the checks of `LZ4F_decompress()` |
 | `System.IO.Hashing.XxHash32` | standard XXH32 implementation for frame checksums |
-| `native/build-native.cmd` | builds `native/bin/lz4native.dll` (MSVC x64, `/O2 /GL /arch:AVX2`; override with `LZ4_ARCH`, e.g. `AVX512`) from the submodule |
+| `native/lz4native.proj` | builds the reference DLL from the submodule using MSVC x64 and `native/build-native.cmd` |
 | `shared/` | P/Invoke bindings to the native library, test data generators |
 | `lz4managed.Tests/` | validation of the managed port against the native implementation (xunit) |
 | `lz4managed.Benchmarks/` | throughput comparison managed vs native |
@@ -282,8 +287,9 @@ cost of sending the dictionary.
 
 ## Build, test, benchmark
 
-Requirements: .NET 11 SDK, and Visual Studio with C++ tools (for the native reference DLL, which the test and benchmark
-projects build automatically on first build).
+The tests and benchmarks require the .NET 11 SDK and Visual Studio with C++ tools. They share the native reference DLL
+in `native/bin/<Configuration>/<LZ4_ARCH>/`, which MSBuild rebuilds when the native sources or build script change. The
+default architecture is `AVX2`. Set `LZ4_ARCH` to change it.
 
 ```
 git submodule update --init
