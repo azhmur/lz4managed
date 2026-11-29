@@ -1,3 +1,4 @@
+using System.Buffers;
 using BenchmarkDotNet.Attributes;
 using LZ4Managed.Reference;
 
@@ -73,10 +74,14 @@ public class StreamCompress : StreamBenchmarkBase
     }
 }
 
-/// <summary>LZ4F_decompress vs LZ4FrameDecoderStream, read into a 64 KB buffer.</summary>
+/// <summary>Native and managed buffer decoding and managed stream reads into a 64 KB buffer.</summary>
 public class StreamDecompress : StreamBenchmarkBase
 {
+    [Params(false, true)]
+    public bool IndependentBlocks { get; set; }
+
     private LZ4Native.FrameDecoder? _native;
+    private LZ4FrameDecompressor? _managed;
     private byte[] _frame = [];
     private readonly byte[] _chunk = new byte[ChunkSize];
 
@@ -85,14 +90,43 @@ public class StreamDecompress : StreamBenchmarkBase
     {
         SetupData();
         _native = new LZ4Native.FrameDecoder();
-        _frame = LZ4Native.CompressFrameToArray(Data, Options);   // the same frame for both
+        _managed = new LZ4FrameDecompressor();
+        _frame = LZ4Native.CompressFrameToArray(Data, Options with { IndependentBlocks = IndependentBlocks });
     }
 
     [GlobalCleanup]
-    public void Cleanup() => _native?.Dispose();
+    public void Cleanup()
+    {
+        _native?.Dispose();
+        _managed?.Dispose();
+    }
 
     [Benchmark(Baseline = true)]
     public long Native() => _native!.Decompress(_frame, _chunk);
+
+    [Benchmark]
+    public long ManagedBuffer()
+    {
+        LZ4FrameDecompressor decoder = _managed!;
+        decoder.Reset();
+        ReadOnlySpan<byte> source = _frame;
+        long total = 0;
+        while (true)
+        {
+            OperationStatus status = decoder.Decompress(source, _chunk, out int consumed, out int written);
+            total += written;
+            source = source.Slice(consumed);
+            if (status == OperationStatus.Done)
+            {
+                return total;
+            }
+
+            if (status != OperationStatus.DestinationTooSmall)
+            {
+                throw new InvalidDataException("The benchmark frame did not decode completely.");
+            }
+        }
+    }
 
     [Benchmark]
     public long Managed()

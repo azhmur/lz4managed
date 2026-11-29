@@ -214,9 +214,8 @@ public static class LZ4Frame
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxDecompressedSize);
         int limit = Math.Min(maxDecompressedSize, Array.MaxLength);
-        var writer = new ArrayFrameWriter(limit);
-        Decompress(source, writer, limit, dictionary);
-        return writer.ToArray();
+        ThrowIfError(LZ4FrameDecoder.DecodeToArray(source, limit, DictionarySpan(dictionary), out byte[] result));
+        return result;
     }
 
     /// <summary>Reads the header of the LZ4 frame at the start of <paramref name="source"/> (LZ4F_getFrameInfo()).</summary>
@@ -243,7 +242,7 @@ public static class LZ4Frame
         return true;
     }
 
-    private static LZ4FrameInfo ToInfo(in LZ4FrameDecoder.Header header) =>
+    internal static LZ4FrameInfo ToInfo(in LZ4FrameDecoder.Header header) =>
         new(
             header.HeaderSize,
             (LZ4FrameBlockSize)header.BlockSizeId,

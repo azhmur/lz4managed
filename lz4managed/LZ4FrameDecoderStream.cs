@@ -10,8 +10,8 @@ namespace LZ4Managed;
 /// <summary>
 /// Decompresses LZ4 frames read from an underlying stream : all frames until its end (concatenated frames,
 /// skippable frames skipped), with the validations of <see cref="LZ4Frame.Decompress(ReadOnlySpan{byte}, LZ4Dictionary?)"/>.
-/// Memory use : about 1 MB for frames of 64 KB and 256 KB blocks, 3 block sizes for larger blocks (1 MB and 4 MB) ;
-/// buffers come from <see cref="System.Buffers.ArrayPool{T}.Shared"/>, and are returned to it on dispose.
+/// Linked blocks use a sliding history buffer. Independent uncompressed blocks can be read straight into the caller's
+/// buffer. Internal buffers come from <see cref="System.Buffers.ArrayPool{T}.Shared"/> and are returned on dispose.
 /// </summary>
 /// <remarks>
 /// Invalid input throws <see cref="InvalidDataException"/> when reached, after any data returned by earlier reads.
@@ -20,6 +20,7 @@ namespace LZ4Managed;
 public sealed class LZ4FrameDecoderStream : Stream
 {
     private const int HistorySize = 64 * 1024;
+    private const int EndOfInput = -1;
 
     private readonly Stream _input;
     private readonly bool _leaveOpen;
@@ -32,7 +33,7 @@ public sealed class LZ4FrameDecoderStream : Stream
     private LZ4FrameDecoder.Header _header;
     private int _maxBlockSize;
     private ulong _remaining;          // content size not decoded yet (frames with a content size)
-    private XxHash32 _contentHash = new();
+    private XxHash32? _contentHash;
 
     // compressed block, and decoded data : _output[0.._readPos) history of linked blocks, [_readPos.._outputEnd) not read yet
     private byte[] _block = [];
@@ -100,11 +101,19 @@ public sealed class LZ4FrameDecoderStream : Stream
 
         try
         {
+            var reader = new SyncReader(_input);
             while (_readPos == _outputEnd)
             {
-                if (!DecodeNext(new SyncReader(_input)).GetAwaiter().GetResult())
+                int directSize = DecodeNext(reader, buffer.Length).GetAwaiter().GetResult();
+                if (directSize == EndOfInput)
                 {
                     return 0;
+                }
+
+                if (directSize > 0)
+                {
+                    ReadIndependentBlock(buffer.Slice(0, directSize), reader);
+                    return directSize;
                 }
             }
         }
@@ -140,11 +149,19 @@ public sealed class LZ4FrameDecoderStream : Stream
 
         try
         {
+            var reader = new AsyncReader(_input, cancellationToken);
             while (_readPos == _outputEnd)
             {
-                if (!await DecodeNext(new AsyncReader(_input, cancellationToken)).ConfigureAwait(false))
+                int directSize = await DecodeNext(reader, buffer.Length).ConfigureAwait(false);
+                if (directSize == EndOfInput)
                 {
                     return 0;
+                }
+
+                if (directSize > 0)
+                {
+                    await ReadIndependentBlockAsync(buffer.Slice(0, directSize), reader).ConfigureAwait(false);
+                    return directSize;
                 }
             }
         }
@@ -261,22 +278,50 @@ public sealed class LZ4FrameDecoderStream : Stream
     {
         if (await reader.ReadAtLeast(buffer).ConfigureAwait(false) < buffer.Length)
         {
-            throw new InvalidDataException("The LZ4 frame is truncated.");
+            throw Truncated();
         }
+    }
+
+    private void ReadIndependentBlock(Span<byte> block, SyncReader reader)
+    {
+        if (_input.ReadAtLeast(block, block.Length, throwOnEndOfStream: false) < block.Length)
+        {
+            throw Truncated();
+        }
+
+        if (_header.BlockChecksum)
+        {
+            ReadExactly(reader, _small.AsMemory(0, BlockChecksumSize)).GetAwaiter().GetResult();
+            CheckBlockChecksum(block, _small);
+        }
+
+        AccountBlock(block);
+    }
+
+    private async ValueTask ReadIndependentBlockAsync(Memory<byte> block, AsyncReader reader)
+    {
+        await ReadExactly(reader, block).ConfigureAwait(false);
+        if (_header.BlockChecksum)
+        {
+            await ReadExactly(reader, _small.AsMemory(0, BlockChecksumSize)).ConfigureAwait(false);
+            CheckBlockChecksum(block.Span, _small);
+        }
+
+        AccountBlock(block.Span);
     }
 
     // ------------------------------------------------------------------ decoding
 
     /// <summary>
-    /// Decodes the next element of input : a frame header (or a skippable frame), a block, or the end of a frame.
-    /// Returns false at the end of input (between frames).
+    /// Decodes the next element into internal buffers. Returns the size of an independent uncompressed block
+    /// that the caller can read directly, zero if this method handled the element, or EndOfInput.
     /// </summary>
-    private async ValueTask<bool> DecodeNext<TReader>(TReader reader)
+    private async ValueTask<int> DecodeNext<TReader>(TReader reader, int directCapacity)
         where TReader : IReader
     {
         if (_endOfInput)
         {
-            return false;
+            return EndOfInput;
         }
 
         if (!_inFrame)
@@ -286,12 +331,12 @@ public sealed class LZ4FrameDecoderStream : Stream
             if (n == 0)
             {
                 _endOfInput = true;
-                return false;
+                return EndOfInput;
             }
 
             if (n < 4)
             {
-                throw new InvalidDataException("The LZ4 frame is truncated.");
+                throw Truncated();
             }
 
             uint magic = BinaryPrimitives.ReadUInt32LittleEndian(_small);
@@ -299,7 +344,7 @@ public sealed class LZ4FrameDecoderStream : Stream
             {
                 await ReadExactly(reader, _small.AsMemory(4, 4)).ConfigureAwait(false);
                 await Skip(reader, BinaryPrimitives.ReadUInt32LittleEndian(_small.AsSpan(4))).ConfigureAwait(false);
-                return true;
+                return 0;
             }
 
             await ReadExactly(reader, _small.AsMemory(4, HeaderSizeMin - 4)).ConfigureAwait(false);
@@ -311,7 +356,6 @@ public sealed class LZ4FrameDecoderStream : Stream
 
             Check(LZ4FrameDecoder.DecodeHeader(_small.AsSpan(0, headerSize), out _header));
             StartFrame();
-            return true;
         }
 
         // block header
@@ -320,7 +364,7 @@ public sealed class LZ4FrameDecoderStream : Stream
         if (blockHeader == 0)
         {
             await EndFrame(reader).ConfigureAwait(false);
-            return true;
+            return 0;
         }
 
         int blockSize = (int)(blockHeader & 0x7FFFFFFFU);
@@ -329,16 +373,21 @@ public sealed class LZ4FrameDecoderStream : Stream
             throw new InvalidDataException("Invalid block size in the LZ4 frame.");
         }
 
-        int pos = PrepareOutput();
-        int decoded;
-        if ((blockHeader & BlockUncompressedFlag) != 0)
+        bool uncompressed = (blockHeader & BlockUncompressedFlag) != 0;
+        if (uncompressed && _header.ContentSize != 0 && (ulong)blockSize > _remaining)
         {
-            // uncompressed block : read directly into the output buffer
-            if (_header.ContentSize != 0 && (ulong)blockSize > _remaining)
-            {
-                throw FrameSizeWrong();
-            }
+            throw FrameSizeWrong();
+        }
 
+        if (uncompressed && _header.Independent && blockSize > 0 && blockSize <= directCapacity)
+        {
+            return blockSize;
+        }
+
+        int pos = PrepareOutput(uncompressed ? blockSize : _maxBlockSize);
+        int decoded;
+        if (uncompressed)
+        {
             await ReadExactly(reader, _output.AsMemory(pos, blockSize)).ConfigureAwait(false);
             if (_header.BlockChecksum)
             {
@@ -351,12 +400,17 @@ public sealed class LZ4FrameDecoderStream : Stream
         else
         {
             int crcSize = _header.BlockChecksum ? BlockChecksumSize : 0;
+            if (_block.Length < blockSize + crcSize)
+            {
+                Rent(ref _block, _maxBlockSize + crcSize);
+            }
+
             await ReadExactly(reader, _block.AsMemory(0, blockSize + crcSize)).ConfigureAwait(false);
             decoded = DecodeBlock(blockSize, pos);
         }
 
         EndBlock(pos, decoded);
-        return true;
+        return 0;
     }
 
     private async ValueTask Skip<TReader>(TReader reader, uint size)
@@ -381,18 +435,10 @@ public sealed class LZ4FrameDecoderStream : Stream
         _inFrame = true;
         _maxBlockSize = GetBlockSize(_header.BlockSizeId);
         _remaining = _header.ContentSize;
-        _contentHash = new();
-        int blockCapacity = _maxBlockSize + BlockChecksumSize;
-        if (_block.Length < blockCapacity)
+        if (_header.ContentChecksum)
         {
-            Rent(ref _block, blockCapacity);
-        }
-
-        // room for several blocks after the history : it is moved back to the start only when the buffer is full
-        int outputCapacity = Math.Max(HistorySize + (2 * _maxBlockSize), 1 << 20);
-        if (_output.Length < outputCapacity)
-        {
-            Rent(ref _output, outputCapacity);
+            _contentHash ??= new XxHash32();
+            _contentHash.Reset();
         }
 
         _readPos = 0;
@@ -404,8 +450,14 @@ public sealed class LZ4FrameDecoderStream : Stream
     /// the previous output (all of it is history, contiguous), or, when no block fits there anymore, after the last 64 KB
     /// of output moved to the start (offsets can't reach beyond 64 KB).
     /// </summary>
-    private int PrepareOutput()
+    private int PrepareOutput(int blockCapacity)
     {
+        int bufferSize = _header.Independent ? blockCapacity : Math.Max(HistorySize + (2 * _maxBlockSize), 1 << 20);
+        if (_output.Length < bufferSize)
+        {
+            Rent(ref _output, bufferSize);
+        }
+
         if (_header.Independent)
         {
             return 0;
@@ -449,18 +501,22 @@ public sealed class LZ4FrameDecoderStream : Stream
     /// <summary>Accounts the block decoded at <paramref name="pos"/>, which becomes readable.</summary>
     private void EndBlock(int pos, int decoded)
     {
+        AccountBlock(_output.AsSpan(pos, decoded));
+        _readPos = pos;
+        _outputEnd = pos + decoded;
+    }
+
+    private void AccountBlock(ReadOnlySpan<byte> block)
+    {
         if (_header.ContentSize != 0)
         {
-            _remaining -= (ulong)decoded;
+            _remaining -= (ulong)block.Length;
         }
 
         if (_header.ContentChecksum)
         {
-            _contentHash.Append(_output.AsSpan(pos, decoded));
+            _contentHash!.Append(block);
         }
-
-        _readPos = pos;
-        _outputEnd = pos + decoded;
     }
 
     private static void CheckBlockChecksum(ReadOnlySpan<byte> data, ReadOnlySpan<byte> checksum)
@@ -474,6 +530,8 @@ public sealed class LZ4FrameDecoderStream : Stream
     private static InvalidDataException FrameSizeWrong() =>
         new("The decompressed size doesn't match the LZ4 frame content size.");
 
+    private static InvalidDataException Truncated() => new("The LZ4 frame is truncated.");
+
     private async ValueTask EndFrame<TReader>(TReader reader)
         where TReader : IReader
     {
@@ -485,7 +543,7 @@ public sealed class LZ4FrameDecoderStream : Stream
         if (_header.ContentChecksum)
         {
             await ReadExactly(reader, _small.AsMemory(0, 4)).ConfigureAwait(false);
-            if (BinaryPrimitives.ReadUInt32LittleEndian(_small) != _contentHash.GetCurrentHashAsUInt32())
+            if (BinaryPrimitives.ReadUInt32LittleEndian(_small) != _contentHash!.GetCurrentHashAsUInt32())
             {
                 throw new InvalidDataException("LZ4 frame content checksum mismatch.");
             }

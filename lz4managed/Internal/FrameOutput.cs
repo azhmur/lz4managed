@@ -115,16 +115,10 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer, long max
         _maxBlockSize = maxBlockSize;
         _op = 0;
         _target = default;
-        if (header.ContentSize > (ulong)Room)
+        LZ4FrameStatus status = LZ4FrameDecoder.CheckOutputSize(header.ContentSize, Room, frameInputSize);
+        if (status != LZ4FrameStatus.Ok)
         {
-            return LZ4FrameStatus.ContentTooLarge;   // refused before decoding, or allocating, anything
-        }
-
-        // Even match length extensions can add at most 255 bytes of output per input byte.
-        // The bound includes all input left, so it also holds when more frames follow this one.
-        if (header.ContentSize > 256UL * (ulong)frameInputSize)
-        {
-            return LZ4FrameStatus.FrameSizeWrong;
+            return status;
         }
 
         if (header.ContentSize != 0 && header.ContentSize <= (ulong)Array.MaxLength)
@@ -248,45 +242,96 @@ internal ref struct BufferWriterFrameOutput(IBufferWriter<byte> writer, long max
     private static Span<byte> GetSpan(IBufferWriter<byte> writer, int size) => BufferWriterHelper.GetSpan(writer, size);
 }
 
-/// <summary>Grows the output as needed and returns the backing array when the decoded content fills it.</summary>
-internal sealed class ArrayFrameWriter(int limit) : IBufferWriter<byte>
+/// <summary>Contiguous output that also holds the history of linked blocks.</summary>
+internal struct ArrayFrameOutput(int limit) : IFrameOutput
 {
-    private byte[] _buffer = [];
+    private byte[]? _buffer;
+    private bool _pooled;
     private int _written;
+    private int _frameStart;
+    private int _frameEnd;
+    private int _maxBlockSize;
+    private bool _knownSize;
+    private bool _independent;
 
-    public void Advance(int count) => _written += count;
+    public readonly bool LimitReached => !_knownSize;
 
-    public Memory<byte> GetMemory(int sizeHint = 0)
+    public LZ4FrameStatus BeginFrame(in LZ4FrameDecoder.Header header, int maxBlockSize, int frameInputSize)
     {
-        EnsureCapacity(sizeHint);
-        return _buffer.AsMemory(_written);
+        LZ4FrameStatus status = LZ4FrameDecoder.CheckOutputSize(header.ContentSize, limit - _written, frameInputSize);
+        if (status != LZ4FrameStatus.Ok)
+        {
+            return status;
+        }
+
+        _frameStart = _written;
+        _maxBlockSize = maxBlockSize;
+        _independent = header.Independent;
+        _knownSize = header.ContentSize != 0;
+        _frameEnd = _knownSize ? _written + (int)header.ContentSize : limit;
+        if (_knownSize)
+        {
+            if (_buffer is null)
+            {
+                // For a typical single frame, decode into the array we will return.
+                _buffer = GC.AllocateUninitializedArray<byte>(_frameEnd);
+            }
+            else
+            {
+                EnsureCapacity(_frameEnd);
+            }
+        }
+
+        return LZ4FrameStatus.Ok;
     }
 
-    public Span<byte> GetSpan(int sizeHint = 0)
+    public Span<byte> GetBlockTarget(out int prefixSize)
     {
-        EnsureCapacity(sizeHint);
-        return _buffer.AsSpan(_written);
+        prefixSize = _independent ? 0 : _written - _frameStart;
+        int capacity = Math.Min(_maxBlockSize, _frameEnd - _written);
+        if (!_knownSize)
+        {
+            EnsureCapacity(_written + capacity);
+        }
+
+        return _buffer.AsSpan(_written, capacity);
     }
 
-    public byte[] ToArray() => _written == _buffer.Length ? _buffer : _buffer.AsSpan(0, _written).ToArray();
+    public void Commit(int decoded) => _written += decoded;
 
-    private void EnsureCapacity(int sizeHint)
+    public readonly uint ContentChecksum() => XxHash32.HashToUInt32(_buffer.AsSpan(_frameStart, _written - _frameStart), 0);
+
+    public readonly void EndFrame()
     {
-        long needed = (long)_written + Math.Max(sizeHint, 1);
-        if (needed <= _buffer.Length)
+    }
+
+    public readonly byte[] ToArray() =>
+        !_pooled && _buffer?.Length == _written ? _buffer : _buffer.AsSpan(0, _written).ToArray();
+
+    public void Dispose()
+    {
+        if (_pooled)
+        {
+            ArrayPool<byte>.Shared.Return(_buffer!);
+            _buffer = null;
+            _pooled = false;
+        }
+    }
+
+    private void EnsureCapacity(int needed)
+    {
+        int currentCapacity = _buffer?.Length ?? 0;
+        if (needed <= currentCapacity)
         {
             return;
         }
 
-        if (needed > limit)
-        {
-            throw LZ4Frame.Error(LZ4FrameStatus.ContentTooLarge);
-        }
-
-        int capacity = (int)Math.Min(limit, Math.Max(needed, 2L * _buffer.Length));
-        byte[] buffer = GC.AllocateUninitializedArray<byte>(capacity);
+        int capacity = (int)Math.Min(limit, Math.Max(needed, 2L * currentCapacity));
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(capacity);
         _buffer.AsSpan(0, _written).CopyTo(buffer);
+        Dispose();
         _buffer = buffer;
+        _pooled = true;
     }
 }
 

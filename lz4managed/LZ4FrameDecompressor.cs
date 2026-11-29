@@ -54,6 +54,7 @@ public sealed class LZ4FrameDecompressor : IDisposable
     // current frame
     private LZ4FrameDecoder.Header _header;
     private LZ4FrameInfo? _frameInfo;
+    private bool _hasFrameInfo;
     private int _maxBlockSize;
     private ulong _remaining;          // content size not decoded yet (frames with a content size)
     private XxHash32? _contentHash;
@@ -90,7 +91,7 @@ public sealed class LZ4FrameDecompressor : IDisposable
     public bool FrameInProgress => _stage is not (Stage.Magic or Stage.Failed) || _smallCount > 0;
 
     /// <summary>Header of the current frame, once read (null between frames, and for skippable frames).</summary>
-    public LZ4FrameInfo? FrameInfo => _frameInfo;
+    public LZ4FrameInfo? FrameInfo => _hasFrameInfo ? _frameInfo ??= LZ4Frame.ToInfo(in _header) : null;
 
     /// <summary>Content decompressed in total, delivered or not.</summary>
     public long TotalDecompressed => _totalOut;
@@ -102,6 +103,7 @@ public sealed class LZ4FrameDecompressor : IDisposable
         _stage = Stage.Magic;
         _smallCount = 0;
         _frameInfo = null;
+        _hasFrameInfo = false;
         _outputEnd = 0;
         _pendingStart = 0;
         _totalOut = 0;
@@ -227,6 +229,7 @@ public sealed class LZ4FrameDecompressor : IDisposable
                 case Stage.FrameEnd:
                     _stage = Stage.Magic;
                     _frameInfo = null;
+                    _hasFrameInfo = false;
                     return OperationStatus.Done;
 
                 case Stage.Magic:
@@ -383,7 +386,7 @@ public sealed class LZ4FrameDecompressor : IDisposable
     {
         Check(LZ4FrameDecoder.DecodeHeader(_small.AsSpan(0, headerSize), out _header));
         _smallCount = 0;
-        _frameInfo = LZ4Frame.GetFrameInfo(_small.AsSpan(0, headerSize));
+        _hasFrameInfo = true;
         if (_header.ContentSize > (ulong)(_maxDecompressedSize - _totalOut))
         {
             throw Error(LZ4FrameStatus.ContentTooLarge);   // refused before decoding anything

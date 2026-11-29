@@ -292,6 +292,56 @@ public class StreamTests(ITestOutputHelper output)
         Assert.Empty(DecompressWithStream([], 1, 100));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DecoderStream_IndependentUncompressedBlock_ReadsDirectlyIntoCallerBuffer(bool useAsync)
+    {
+        byte[] expected = TestData.Random(64 * 1024, 17);
+        byte[] frame = LZ4Native.CompressFrameToArray(expected,
+            new LZ4FrameOptions { IndependentBlocks = true, ContentSize = true, BlockChecksum = true, ContentChecksum = true });
+        byte[] destination = new byte[expected.Length];
+        using var source = new ReadDestinationStream(frame, destination);
+        await using var decoder = new LZ4FrameDecoderStream(source, leaveOpen: true);
+
+        int count = useAsync ? await decoder.ReadAsync(destination) : decoder.Read(destination);
+        Assert.Equal(expected.Length, count);
+        Assert.Equal(expected, destination);
+        Assert.True(source.ReadIntoDestination);
+        Assert.Equal(-1, decoder.ReadByte());
+    }
+
+    [Fact]
+    public void DecoderStream_DirectRead_RejectsBadBlockChecksum()
+    {
+        byte[] data = TestData.Random(4096, 17);
+        byte[] frame = LZ4Native.CompressFrameToArray(data,
+            new LZ4FrameOptions { IndependentBlocks = true, BlockChecksum = true });
+        int checksumOffset = LZ4Frame.GetFrameInfo(frame).HeaderSize + sizeof(uint) + data.Length;
+        frame[checksumOffset] ^= 1;
+        using var decoder = new LZ4FrameDecoderStream(new MemoryStream(frame));
+
+        Assert.Throws<InvalidDataException>(() => decoder.Read(new byte[data.Length]));
+        Assert.False(decoder.CanRead);
+    }
+
+    private sealed class ReadDestinationStream(byte[] frame, byte[] destination) : MemoryStream(frame)
+    {
+        public bool ReadIntoDestination { get; private set; }
+
+        public override int Read(Span<byte> buffer)
+        {
+            ReadIntoDestination |= buffer.Overlaps(destination);
+            return base.Read(buffer);
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
+    }
+
     [Fact]
     public async Task DecoderStream_PreCanceledRead_LeavesBufferedDataAvailable()
     {

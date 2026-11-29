@@ -50,7 +50,8 @@ LZ4FrameInfo info = LZ4Frame.GetFrameInfo(frame);            // header : content
 
 Frame decompression throws `InvalidDataException` on invalid input: truncated or corrupted frames, checksum mismatches,
 or a wrong content size. It checks everything the native `LZ4F_decompress()` checks.
-The array overload checks declared sizes against the available input and decodes each frame once. The optional
+The array overload checks declared sizes against the available input and decodes each frame once. For frames of
+unknown size, a growing pooled buffer holds both the decoded data and its linked-block history. The optional
 `maxDecompressedSize` limit applies across concatenated frames.
 
 ### Buffer writers
@@ -206,7 +207,8 @@ whole content, whatever the sizes of the writes:
   checks it.
 
 `LZ4FrameDecoderStream` decodes block by block, with the same checks as `LZ4Frame.Decompress`, and keeps 64 KB of history
-for linked blocks. Both streams support async I/O (`WriteAsync`, `ReadAsync`, `DisposeAsync`).
+for linked blocks. An independent uncompressed block can be read straight into the caller's buffer when it fits.
+Both streams support async I/O (`WriteAsync`, `ReadAsync`, `DisposeAsync`).
 An already-canceled read or write leaves the stream usable. If an underlying read or write is interrupted, dispose
 the LZ4 stream because the underlying stream may have transferred part of the frame.
 
@@ -311,7 +313,9 @@ the test project does that. Reports are written to `BenchmarkDotNet.Artifacts/re
 | `CompressHC` | `LZ4Codec.CompressHC` | `LZ4_compress_HC` (reused state) | 7 data sets × levels 2, 9, 12 |
 | `Decompress` | `LZ4Codec.Decompress` | `LZ4_decompress_safe` | 7 data sets |
 | `StreamCompress` | `LZ4FrameEncoderStream`, 64 KB writes | `LZ4F_compressBegin` / `LZ4F_compressUpdate` (64 KB chunks) / `LZ4F_compressEnd` | 5 whole data sets × levels 0, 9 |
-| `StreamDecompress` | `LZ4FrameDecoderStream`, 64 KB reads | `LZ4F_decompress` into a 64 KB buffer per call | 5 whole data sets × frames of levels 0, 9 |
+| `StreamDecompress` | `LZ4FrameDecoderStream` and `LZ4FrameDecompressor`, 64 KB output buffers | `LZ4F_decompress` into a 64 KB buffer per call | 5 data sets × levels 0, 9 × linked and independent blocks |
+| `FrameArrayDecompress` | new array and caller-owned span | | CoreLib and 8 MiB text with and without a declared content size |
+| `SmallFrameDecompress` | stream and reusable incremental decompressor | | 1 and 4 KiB text, with and without checksums |
 
 In the stream benchmarks, the native compression and decompression contexts are created once and reused. Each managed
 stream is created per frame, as in typical use. Its buffers and LZ4 state come from pools, so a warm stream allocates

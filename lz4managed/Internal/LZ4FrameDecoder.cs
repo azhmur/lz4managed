@@ -133,6 +133,35 @@ internal static class LZ4FrameDecoder
         return status;
     }
 
+    internal static LZ4FrameStatus DecodeToArray(ReadOnlySpan<byte> src, int maxSize, ReadOnlySpan<byte> dictionary, out byte[] result)
+    {
+        var output = new ArrayFrameOutput(maxSize);
+        try
+        {
+            LZ4FrameStatus status = DecodeAll(src, ref output, dictionary);
+            result = status == LZ4FrameStatus.Ok ? output.ToArray() : [];
+            return status == LZ4FrameStatus.DestinationTooSmall
+                ? (output.LimitReached ? LZ4FrameStatus.ContentTooLarge : LZ4FrameStatus.FrameSizeWrong)
+                : status;
+        }
+        finally
+        {
+            output.Dispose();
+        }
+    }
+
+    internal static LZ4FrameStatus CheckOutputSize(ulong declaredSize, long room, int frameInputSize)
+    {
+        if (declaredSize > (ulong)room)
+        {
+            return LZ4FrameStatus.ContentTooLarge;
+        }
+
+        // Match length extensions add at most 255 bytes of output per input byte.
+        // The input size includes subsequent frames, so this is a conservative bound.
+        return declaredSize > 256UL * (ulong)frameInputSize ? LZ4FrameStatus.FrameSizeWrong : LZ4FrameStatus.Ok;
+    }
+
     /// <summary>
     /// Decodes all frames of <paramref name="src"/> into <paramref name="dst"/>, at most <paramref name="maxSize"/> bytes
     /// (<see cref="LZ4FrameStatus.ContentTooLarge"/> beyond). Never returns <see cref="LZ4FrameStatus.DestinationTooSmall"/> :
