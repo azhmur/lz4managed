@@ -4,7 +4,8 @@ A fully managed C# port of the [LZ4](https://github.com/lz4/lz4) compression lib
 from the native reference implementation in the `lz4` git submodule (`lz4/lib/lz4.c`, `lz4hc.c`, `lz4frame.c`, v1.11.2).
 
 The port keeps the reference algorithms unchanged: **its compressed output is byte-identical to native lz4** for every
-level and parameter, for blocks and frames. Tests check this against the native library built from the same submodule.
+level and parameter, for blocks and frames. Tests check this against native lz4 from the
+[NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4) NuGet package (lz4 v1.11.1).
 
 ## API
 
@@ -142,46 +143,6 @@ bool whole = LZ4Frame.TryFindFrameEnd(received, ref position, out long length);
   total, even when the frame arrives in many small reads. If the frame is incomplete, `length` is the smallest size it
   can still have.
 
-### MessagePack-CSharp v4 (prototype)
-
-`lz4managed.MessagePack/` is a prototype `MessagePackMessageProcessor` for MessagePack-CSharp v4, built on the release
-candidate `4.0.0-rc.1`. It follows v4's own `Lz4FrameProcessor` (package `MessagePack.LZ4`, native lz4 through
-`NativeCompressions`): every message is a standard LZ4 frame with its content size, there is a 64 MB cap by default,
-and the processor marks the message boundaries itself.
-
-```csharp
-var options = MessagePackSerializerOptions.Default.WithLZ4ManagedFrame();   // instead of .WithLz4Frame()
-var withDict = MessagePackSerializerOptions.Default.WithLZ4ManagedFrame(dictionary, dictionaryId: 42);   // .WithLz4Frame(dict, 42)
-```
-
-- **Encoding:** a message of one segment is compressed in one pass. Other messages, and the serializer's own write
-  buffers (`TryEncode<TWriteBuffer>`), go through `LZ4FrameCompressor`, one per thread.
-- **Decoding:** messages are decoded into one pooled buffer, sized from the content size in the frame header.
-  Messages of several segments go through `LZ4FrameDecompressor`.
-- **Dictionaries:** a frame whose dictionary ID differs from the processor's is refused, as v4 does.
-- **Message boundaries:** `TryFindMessageEnd` uses `TryFindFrameEnd`.
-
-The tests in `lz4managed.MessagePack.Tests/` check it against v4's native processor:
-- each reads the other's messages, single messages as well as message streams read 7 bytes at a time;
-- with a dictionary, too: each reads the other's messages, the sizes are the same, and a wrong dictionary ID is
-  refused;
-- every serializer entry point writes the one-shot frame of the message;
-- the cap holds, and invalid input is refused.
-
-The frames are valid but not always byte-identical to the native processor's. v4 compresses with native lz4's
-incremental API, which flags a single-block frame as linked and finds slightly different matches in larger messages.
-
-Throughput against the native processor (indicative: best of 7 short runs, i7-12700K, text-like string arrays):
-
-| Message | Serialize | Deserialize |
-|---|---|---|
-| 1 KB | +16% | +64% |
-| 14 KB | +1% | +7% |
-| 223 KB | 0% | −6% |
-| 3.5 MB | −3% | −2% |
-
-Small messages gain most, probably because the managed code skips the cost of calling into native code.
-
 ### Streams
 
 ```csharp
@@ -249,7 +210,7 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 
 | Path | Content |
 |---|---|
-| `lz4/` | git submodule : reference C implementation |
+| `lz4/` | git submodule : reference C implementation (source of the port, and test data) |
 | `lz4managed/` | the managed library (`LZ4Managed.dll`) |
 | `lz4managed/Internal/LZ4Fast.cs` | port of `LZ4_compress_generic_validated()` (byU16 / byU32 tables, JIT-specialized by generic value-type directives) |
 | `lz4managed/Internal/LZ4HC.cs` | port of `lz4hc.c` (single-shot) |
@@ -258,40 +219,18 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 | `lz4managed/LZ4FrameEncoderStream.cs`, `LZ4FrameDecoderStream.cs` | frame streams |
 | `lz4managed/Internal/LZ4FrameDecoder.cs` | frame decoder, with the checks of `LZ4F_decompress()` |
 | `System.IO.Hashing.XxHash32` | standard XXH32 implementation for frame checksums |
-| `native/lz4native.proj` | builds the reference DLL from the submodule using MSVC x64 and `native/build-native.cmd` |
-| `shared/` | P/Invoke bindings to the native library, test data generators |
-| `lz4managed.Tests/` | validation of the managed port against the native implementation (xunit) |
-| `lz4managed.Benchmarks/` | throughput comparison managed vs native |
-| `lz4managed.Demo/` | GitHub JSON vs. MessagePack with a trained LZ4 dictionary |
-| `lz4managed.MessagePack/` | prototype LZ4 frame processor for MessagePack-CSharp v4 (RC) |
-| `lz4managed.MessagePack.Tests/` | the prototype against v4's native processor (xunit) |
-
-## GitHub dictionary demo
-
-```sh
-dotnet run --project lz4managed.Demo -c Release -- 42
-dotnet run --project lz4managed.Demo -c Release -- 42 10000 100000
-```
-
-The demo uses the seed to choose a starting repository ID and shuffle distinct records from
-[GitHub's public repositories endpoint](https://docs.github.com/en/rest/repos/repos#list-public-repositories).
-Omit the seed for a new sample. The default split is 100 training records and 1,000 held-out records.
-The second command downloads 1,100 pages. Set `GH_TOKEN` or `GITHUB_TOKEN` for an authenticated run with
-sufficient [GitHub API quota](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
-
-It converts each complete repository object to MessagePack, trains a FastCover dictionary on the training split,
-and verifies that every held-out record round-trips through a dictionary-compressed LZ4 frame.
-The table compares the original UTF-8 JSON object bytes, plain MessagePack, and one LZ4 frame per item
-with and without the dictionary. JSON object totals exclude the surrounding page arrays.
-The demo also measures the gzip-encoded HTTP response bodies and estimates the held-out share using its fraction
-of the decoded body bytes. All totals exclude HTTP headers and transport overhead. The final row adds the one-time
-cost of sending the dictionary.
+| `shared/` | native reference calls (NativeCompressions.LZ4 raw bindings), test data generators |
+| `lz4managed.Tests/` | validation of the managed port against native lz4 from NativeCompressions.LZ4 (xunit) |
+| `lz4managed.Benchmarks/` | throughput comparison managed vs native (NativeCompressions.LZ4 package) |
 
 ## Build, test, benchmark
 
-The tests and benchmarks require the .NET 11 SDK and Visual Studio with C++ tools. They share the native reference DLL
-in `native/bin/<Configuration>/<LZ4_ARCH>/`, which MSBuild rebuilds when the native sources or build script change. The
-default architecture is `AVX2`. Set `LZ4_ARCH` to change it.
+The tests and benchmarks require only the .NET 11 SDK (x64). Both compare against native lz4 from the
+[NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4) NuGet package (lz4 v1.11.1), the
+native lz4 that .NET applications use. A few lz4 functions the tests need are not exported by the package's library
+(`LZ4_favorDecompressionSpeed`, `LZ4_setCompressionLevel`, `LZ4_compress_HC_extStateHC_fastReset`); `shared/LZ4Native.cs`
+reaches the same results through exported functions and the package's state structs. The `lz4` submodule provides
+the lz4 sources used as test and benchmark data.
 
 ```
 git submodule update --init
@@ -300,28 +239,30 @@ dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *           
 dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *CompressHC*      # one class (see below)
 dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *Stream*          # stream benchmarks only
 dotnet run   --project lz4managed.Benchmarks -c Release -- --filter * --job short     # quicker, less precise
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* --inProcess --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~5 min block run used for benchmark-results.md
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* --inProcess --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~5 min block run
+dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* *.StreamCompress* *.StreamDecompress* --inProcess --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~10 min run used for benchmark-results.md
 ```
 
-The benchmarks use [BenchmarkDotNet](https://benchmarkdotnet.org), with native as the baseline. The `Ratio` column is
+The benchmarks use [BenchmarkDotNet](https://benchmarkdotnet.org), with NativeCompressions as the baseline. The `Ratio` column is
 managed time relative to native, and `MB/s` is throughput on uncompressed data. The benchmarks don't validate output;
 the test project does that. Reports are written to `BenchmarkDotNet.Artifacts/results/` (GitHub markdown included).
 
-| Class | Managed | Native baseline | Inputs |
+| Class | Managed | NativeCompressions baseline | Inputs |
 |---|---|---|---|
-| `CompressFast` | `LZ4Codec.Compress` | `LZ4_compress_fast` | 7 data sets × acceleration 1, 8 |
-| `CompressHC` | `LZ4Codec.CompressHC` | `LZ4_compress_HC` (reused state) | 7 data sets × levels 2, 9, 12 |
-| `Decompress` | `LZ4Codec.Decompress` | `LZ4_decompress_safe` | 7 data sets |
-| `StreamCompress` | `LZ4FrameEncoderStream`, 64 KB writes | `LZ4F_compressBegin` / `LZ4F_compressUpdate` (64 KB chunks) / `LZ4F_compressEnd` | 5 whole data sets × levels 0, 9 |
-| `StreamDecompress` | `LZ4FrameDecoderStream` and `LZ4FrameDecompressor`, 64 KB output buffers | `LZ4F_decompress` into a 64 KB buffer per call | 5 data sets × levels 0, 9 × linked and independent blocks |
+| `CompressFast` | `LZ4Codec.Compress` | `LZ4.Block.Compress` (acceleration 1), raw `LZ4_compress_fast` (8) | 7 data sets × acceleration 1, 8 |
+| `CompressHC` | `LZ4Codec.CompressHC` | raw `LZ4_compress_HC_extStateHC` (reused state) | 7 data sets × levels 2, 9, 12 |
+| `Decompress` | `LZ4Codec.Decompress` | `LZ4.Block.Decompress` | 7 data sets |
+| `StreamCompress` | `LZ4FrameEncoderStream`, 64 KB writes | `LZ4Encoder` (64 KB chunks, then `Close`) and `LZ4Stream`, 64 KB writes | 5 whole data sets × levels 0, 9 |
+| `StreamDecompress` | `LZ4FrameDecoderStream` and `LZ4FrameDecompressor`, 64 KB output buffers | `LZ4Decoder` and `LZ4Stream`, 64 KB output buffers | 5 data sets × levels 0, 9 × linked and independent blocks |
 | `FrameArrayDecompress` | new array and caller-owned span | | CoreLib and 8 MiB text with and without a declared content size |
 | `SmallFrameDecompress` | stream and reusable incremental decompressor | | 1 and 4 KiB text, with and without checksums |
 
-In the stream benchmarks, the native compression and decompression contexts are created once and reused. Each managed
-stream is created per frame, as in typical use. Its buffers and LZ4 state come from pools, so a warm stream allocates
-only a few hundred bytes per frame. Native
-streaming output differs slightly from the managed stream's one-shot frames, so both sides do the same work, not the
-exact same bytes.
+The package's public block API has no acceleration or HC level parameter, so those cases call its raw C bindings
+(`NativeCompressions.Interop.LZ4NativeMethods`). In the stream benchmarks, `LZ4Encoder` and `LZ4Decoder` are created
+once and reused. Each stream, the package's `LZ4Stream` and the managed ones, is created per frame, as in typical use.
+The managed streams' buffers and LZ4 state come from pools, so a warm stream allocates only a few hundred bytes per
+frame. Native streaming output differs slightly from the managed stream's one-shot frames, so both sides do the same
+work, not the exact same bytes.
 
 ### Validation tests
 
@@ -385,35 +326,37 @@ Each test compares managed and native results:
     decoder.
   - Corrupted blocks, garbage and corrupted frames must fail exactly as native, with the same return codes for blocks.
 
-All 189 library tests pass, and the 15 tests of the MessagePack prototype.
+All 219 tests pass.
 
 ## Benchmark results
 
 Full tables: [benchmark-results.md](benchmark-results.md). These come from a short BenchmarkDotNet run (in-process,
-3 iterations of about 100 ms per case), so treat them as indicative. Test machine: i7-12700K, .NET 11, native built with MSVC x64 `/O2 /GL /arch:AVX2`.
+3 iterations of about 100 ms per case), so treat them as indicative. Test machine: i7-12700K, .NET 11. The native
+baseline is [NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4) 1.3.2 (lz4 v1.11.1).
 
 | Operation | Managed time vs native (lower is better) | Typical throughput (MB/s) |
 |---|---|---|
-| compress fast, acceleration 1 | −2% to +2% | 660–1,170 (22,900 on random data) |
-| compress fast, acceleration 8 | −1% to +3% | 800–1,860 |
-| compress HC 2 | −1% to +7% | 250–390 |
-| compress HC 9 | −11% to +10% | 42–142 |
-| compress HC 12 | −15% to −1% (always faster) | 20–73 |
-| decompress | −7% to +5% | 4,280–6,890 (28,200 on random data) |
-| stream compress, level 0 | 0% to +5% (+11% on random data) | 560–930 (4,040 on random data) |
-| stream compress, level 9 | −19% to 0% | 40–158 |
-| stream decompress | −5% to +8% (+39 to +51% on random data) | 4,200–5,660 (19,200–20,400 on random data) |
+| compress fast, acceleration 1 | +3% to +17% (+4% on random data) | 600–1,020 (22,900 on random data) |
+| compress fast, acceleration 8 | +2% to +26% | 740–1,490 |
+| compress HC 2 | +7% to +13% (+1% on random data) | 245–395 |
+| compress HC 9 | −5% to +13% | 34–159 |
+| compress HC 12 | −17% to +5% | 15–41 |
+| decompress | +4% to +10% (−8% on random data) | 2,470–3,720 (9,000 on random data) |
+| stream compress, level 0 | −2% to +4% (+21% on random data) | 320–515 (2,260 on random data) |
+| stream compress, level 9 | −17% to +7% | 40–84 |
+| stream decompress, linked blocks | `LZ4FrameDecompressor` −15% to +16% (+70% on level 0 text) ; stream −8% to +35% (+84% on level 0 text) | 2,240–6,050 (13,000–21,200 on random data) |
+| stream decompress, independent blocks | `LZ4FrameDecompressor` +3% to +17% ; stream +23% to +38% (random data : −68% to +3%) | 2,100–3,640 (24,600–49,000 on random data) |
 
-Stream rows compare the managed streams (64 KB writes and reads) with the native streaming API (`LZ4F_compressUpdate`,
-`LZ4F_decompress`). The decoder stream is slowest on incompressible data. Such frames are stored as uncompressed blocks, so decoding is
-pure copying, at about 29 GB/s for native. Native copies each block once, straight to the output. A stream needs two
-copies: from the input stream into its buffer, then into the caller's buffer.
+Stream rows compare with the package's `LZ4Encoder` / `LZ4Decoder` (reused). The package's own `LZ4Stream`, created
+per frame as the managed streams are, is within a few percent of `LZ4Encoder` for compression and 3% to 20% slower than
+`LZ4Decoder` for decompression (up to +102% on random or text data). On linked blocks the managed decoder stream matches
+or beats `LZ4Stream`; on independent blocks `LZ4Stream` is faster on most inputs.
 
-These results are for the `ref byte` implementation (managed references, no pinning), against native built with
-`/arch:AVX2`. That is the same instruction set level the JIT uses on this CPU (x86-64-v3; no AVX-512 on Alder Lake).
-Native gained little from AVX2 over the default SSE2 build: LZ4 is mostly scalar code. The largest change is HC
-level 2, where native got about 5% faster.
+Some cases are outliers from the short run: native `StreamCompress` level 9 on CoreLib (712 ms, twice `LZ4Stream`'s
+time on the same frame) makes both other rows read −48%, and native HC 9 on random data and managed HC 12 on the lz4
+sources have errors larger than their mean. Native timings for block compression match the earlier self-built lz4
+v1.11.2 (MSVC `/O2 /GL /arch:AVX2`) within noise.
 
-The native HC baseline reuses an initialized state (`LZ4_initStreamHC` + `LZ4_compress_HC_extStateHC_fastReset`).
+The native HC baseline reuses a state allocated once (`LZ4_compress_HC_extStateHC`, which initializes it per call).
 Plain `LZ4_compress_HC()` allocates its state on every call (`LZ4HC_HEAPMODE=1` by default), which makes it up to
 40% slower on 4 KB blocks. The managed code keeps its tables in reused per-thread buffers.
