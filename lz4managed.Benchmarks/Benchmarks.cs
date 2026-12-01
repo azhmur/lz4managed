@@ -1,10 +1,9 @@
 using BenchmarkDotNet.Attributes;
-using LZ4Managed.Reference;
 
 namespace LZ4Managed.Benchmarks;
 
 // Each benchmark processes a whole data set (as independent single-shot blocks), once per operation.
-// Native (lz4native.dll, MSVC x64 /O2 /GL build of the lz4 submodule) is the baseline :
+// Native (lz4 from the NativeCompressions.LZ4 NuGet package, see NativeLZ4) is the baseline :
 // the Ratio column is managed time / native time, the MB/s column is the throughput on uncompressed data.
 
 /// <summary>A benchmark reporting the bytes of uncompressed data processed by one operation (MB/s column).</summary>
@@ -37,7 +36,7 @@ public abstract class CodecBenchmarkBase : IThroughputBenchmark
     public long ProcessedBytes => DataSets.Get(DataSet).Size(MaxBytes);
 }
 
-/// <summary>LZ4_compress_fast() vs LZ4Codec.Compress().</summary>
+/// <summary>LZ4.Block.Compress() (acceleration 1) or LZ4_compress_fast() vs LZ4Codec.Compress().</summary>
 public class CompressFast : CodecBenchmarkBase
 {
     [Params(1, 8)]
@@ -52,7 +51,7 @@ public class CompressFast : CodecBenchmarkBase
         long total = 0;
         foreach (var b in Blocks)
         {
-            total += LZ4Native.CompressFast(b, Dst, Acceleration);
+            total += NativeLZ4.CompressFast(b, Dst, Acceleration);
         }
 
         return total;
@@ -73,8 +72,8 @@ public class CompressFast : CodecBenchmarkBase
 
 /// <summary>
 /// LZ4_compress_HC() vs LZ4Codec.CompressHC().
-/// The native side reuses an initialized extended state (LZ4_initStreamHC + LZ4_compress_HC_extStateHC_fastReset) :
-/// same output as LZ4_compress_HC(), without its per-call allocation (LZ4HC_HEAPMODE=1), i.e. the same work as the managed side.
+/// The native side reuses a state allocated once (LZ4_compress_HC_extStateHC, which initializes it per call) :
+/// same output as LZ4_compress_HC(), without its per-call state allocation, i.e. the same work as the managed side.
 /// Level 12 is limited to the first 2 MB of each data set, to keep run time reasonable.
 /// </summary>
 public class CompressHC : CodecBenchmarkBase
@@ -93,7 +92,7 @@ public class CompressHC : CodecBenchmarkBase
         long total = 0;
         foreach (var b in Blocks)
         {
-            total += LZ4Native.CompressHCReusedState(b, Dst, Level);
+            total += NativeLZ4.CompressHC(b, Dst, Level);
         }
 
         return total;
@@ -112,7 +111,7 @@ public class CompressHC : CodecBenchmarkBase
     }
 }
 
-/// <summary>LZ4_decompress_safe() vs LZ4Codec.Decompress(), on blocks compressed by the fast compressor.</summary>
+/// <summary>LZ4.Block.Decompress() (LZ4_decompress_safe) vs LZ4Codec.Decompress(), on blocks compressed by the fast compressor.</summary>
 public class Decompress : CodecBenchmarkBase
 {
     private byte[][] _compressed = [];
@@ -125,7 +124,7 @@ public class Decompress : CodecBenchmarkBase
         _compressed = Blocks.Select(b =>
         {
             var c = new byte[LZ4Codec.CompressBound(b.Count)];
-            return c[..LZ4Native.CompressFast(b, c, 1)];
+            return c[..LZ4Codec.Compress(b, c)];
         }).ToArray();
         _out = new byte[Blocks.Max(b => b.Count)];
     }
@@ -136,7 +135,7 @@ public class Decompress : CodecBenchmarkBase
         long total = 0;
         for (int i = 0; i < _compressed.Length; i++)
         {
-            total += LZ4Native.Decompress(_compressed[i], _out.AsSpan(0, Blocks[i].Count));
+            total += NativeLZ4.Decompress(_compressed[i], _out.AsSpan(0, Blocks[i].Count));
         }
 
         return total;

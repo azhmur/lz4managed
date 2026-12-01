@@ -5,7 +5,7 @@ using Xunit.Abstractions;
 namespace LZ4Managed.Tests;
 
 /// <summary>
-/// Validates the managed port against the native reference implementation (lz4native.dll, from the lz4 submodule) :
+/// Validates the managed port against the native reference implementation (lz4 from the NativeCompressions.LZ4 package) :
 /// compressed output must be byte-identical, and decompression must return the same results on valid and corrupted input.
 /// </summary>
 public class ValidationTests(ITestOutputHelper output)

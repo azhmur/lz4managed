@@ -1,13 +1,12 @@
 using System.Buffers;
 using BenchmarkDotNet.Attributes;
-using LZ4Managed.Reference;
 
 namespace LZ4Managed.Benchmarks;
 
-// Frame streams : the managed streams against the native streaming API of lz4frame.c, data processed in 64 KB chunks.
-// Native compresses with LZ4F_compressBegin() / LZ4F_compressUpdate() per chunk / LZ4F_compressEnd(),
-// and decompresses with LZ4F_decompress() into a 64 KB output buffer per call, each on a context reused across frames.
-// The managed streams are created per frame, as in typical use : their buffers and LZ4 state come from pools.
+// Frame streams : the managed streams against NativeCompressions.LZ4 (native lz4frame.c), data processed in 64 KB chunks.
+// Native compresses with LZ4Encoder.Compress() per chunk then Close() (LZ4F_compressBegin / Update / End),
+// and decompresses with LZ4Decoder.Decompress() (LZ4F_decompress) into a 64 KB output buffer per call, each reused across frames.
+// NativeStream is the package's LZ4Stream, created per frame as the managed streams are (theirs pool buffers and LZ4 state).
 // Native streaming output differs slightly from one-shot frames (LZ4F_compressUpdate() keeps history in its own buffer),
 // the managed encoder stream produces one-shot frames : both do the same work, not the exact same bytes.
 
@@ -36,10 +35,10 @@ public abstract class StreamBenchmarkBase : IThroughputBenchmark
     }
 }
 
-/// <summary>LZ4F_compressBegin/Update/End vs LZ4FrameEncoderStream, written in 64 KB chunks.</summary>
+/// <summary>LZ4Encoder and LZ4Stream vs LZ4FrameEncoderStream, written in 64 KB chunks.</summary>
 public class StreamCompress : StreamBenchmarkBase
 {
-    private LZ4Native.FrameEncoder? _native;
+    private NativeLZ4.FrameEncoder? _native;
     private byte[] _nativeDst = [];
     private byte[] _managedDst = [];
 
@@ -47,7 +46,7 @@ public class StreamCompress : StreamBenchmarkBase
     public void Setup()
     {
         SetupData();
-        _native = new LZ4Native.FrameEncoder(Options);
+        _native = new NativeLZ4.FrameEncoder(Options);
         _nativeDst = new byte[_native.Bound(Data.Length, ChunkSize)];
         _managedDst = new byte[LZ4Frame.MaxCompressedSize(Data.Length, Options)];
     }
@@ -57,6 +56,22 @@ public class StreamCompress : StreamBenchmarkBase
 
     [Benchmark(Baseline = true)]
     public long Native() => _native!.Compress(Data, ChunkSize, _nativeDst);
+
+    [Benchmark]
+    public long NativeStream()
+    {
+        using var output = new MemoryStream(_nativeDst);
+        var options = NativeLZ4.ToOptions(Options, 0);
+        using (var encoder = new NativeCompressions.LZ4Stream(output, in options, leaveOpen: true))
+        {
+            for (int pos = 0; pos < Data.Length; pos += ChunkSize)
+            {
+                encoder.Write(Data, pos, Math.Min(ChunkSize, Data.Length - pos));
+            }
+        }
+
+        return output.Position;
+    }
 
     [Benchmark]
     public long Managed()
@@ -74,13 +89,13 @@ public class StreamCompress : StreamBenchmarkBase
     }
 }
 
-/// <summary>Native and managed buffer decoding and managed stream reads into a 64 KB buffer.</summary>
+/// <summary>Native and managed buffer decoding and stream reads into a 64 KB buffer.</summary>
 public class StreamDecompress : StreamBenchmarkBase
 {
     [Params(false, true)]
     public bool IndependentBlocks { get; set; }
 
-    private LZ4Native.FrameDecoder? _native;
+    private NativeLZ4.FrameDecoder? _native;
     private LZ4FrameDecompressor? _managed;
     private byte[] _frame = [];
     private readonly byte[] _chunk = new byte[ChunkSize];
@@ -89,9 +104,9 @@ public class StreamDecompress : StreamBenchmarkBase
     public void Setup()
     {
         SetupData();
-        _native = new LZ4Native.FrameDecoder();
+        _native = new NativeLZ4.FrameDecoder();
         _managed = new LZ4FrameDecompressor();
-        _frame = LZ4Native.CompressFrameToArray(Data, Options with { IndependentBlocks = IndependentBlocks });
+        _frame = NativeCompressions.LZ4.Compress(Data, NativeLZ4.ToOptions(Options with { IndependentBlocks = IndependentBlocks }, Data.Length));
     }
 
     [GlobalCleanup]
@@ -103,6 +118,20 @@ public class StreamDecompress : StreamBenchmarkBase
 
     [Benchmark(Baseline = true)]
     public long Native() => _native!.Decompress(_frame, _chunk);
+
+    [Benchmark]
+    public long NativeStream()
+    {
+        using var decoder = new NativeCompressions.LZ4Stream(new MemoryStream(_frame), System.IO.Compression.CompressionMode.Decompress);
+        long total = 0;
+        int n;
+        while ((n = decoder.Read(_chunk)) > 0)
+        {
+            total += n;
+        }
+
+        return total;
+    }
 
     [Benchmark]
     public long ManagedBuffer()
