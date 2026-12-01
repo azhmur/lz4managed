@@ -1,14 +1,17 @@
 using LZ4Managed.Reference;
+using NativeCompressions;
+using NativeCompressions.Interop;
 using Xunit;
 using Xunit.Abstractions;
 
 namespace LZ4Managed.Tests;
 
 /// <summary>
-/// Validates the managed port against the native reference implementation (lz4 from the NativeCompressions.LZ4 package) :
+/// Validates the managed port against the native reference implementation (lz4 from the NativeCompressions.LZ4 package :
+/// its public API where it has the operation, its raw bindings LZ4NativeMethods otherwise) :
 /// compressed output must be byte-identical, and decompression must return the same results on valid and corrupted input.
 /// </summary>
-public class ValidationTests(ITestOutputHelper output)
+public unsafe class ValidationTests(ITestOutputHelper output)
 {
     private const int Guard = 128;
     private const byte GuardByte = 0xA5;
@@ -92,6 +95,82 @@ public class ValidationTests(ITestOutputHelper output)
         }
     }
 
+    // ------------------------------------------------------------------ native operations the public API of NativeCompressions lacks
+
+    /// <summary>LZ4_compress_fast() at any acceleration (LZ4.Block.Compress() has acceleration 1 only).</summary>
+    private static int NativeCompressFast(ReadOnlySpan<byte> src, Span<byte> dst, int acceleration)
+    {
+        fixed (byte* s = src)
+        fixed (byte* d = dst)
+        {
+            return LZ4NativeMethods.LZ4_compress_fast(s, d, src.Length, dst.Length, acceleration);
+        }
+    }
+
+    /// <summary>LZ4_compress_HC() (no block HC in the public API).</summary>
+    private static int NativeCompressHC(ReadOnlySpan<byte> src, Span<byte> dst, int level)
+    {
+        fixed (byte* s = src)
+        fixed (byte* d = dst)
+        {
+            return LZ4NativeMethods.LZ4_compress_HC(s, d, src.Length, dst.Length, level);
+        }
+    }
+
+    /// <summary>LZ4_decompress_safe() : its return code (negative on error), where LZ4.Block.Decompress() throws.</summary>
+    private static int NativeDecompress(ReadOnlySpan<byte> src, Span<byte> dst)
+    {
+        fixed (byte* s = src)
+        fixed (byte* d = dst)
+        {
+            return LZ4NativeMethods.LZ4_decompress_safe(s, d, src.Length, dst.Length);
+        }
+    }
+
+    /// <summary>
+    /// LZ4_compress_HC() with favorDecSpeed. LZ4_favorDecompressionSpeed() is not exported by the package's library :
+    /// the flag is set in the state of a fresh stream, whose first LZ4_compress_HC_continue() compresses without
+    /// dictionary, as LZ4_compress_HC_extStateHC_fastReset() would.
+    /// </summary>
+    private static int NativeCompressHCFavorDecSpeed(ReadOnlySpan<byte> src, Span<byte> dst, int level)
+    {
+        LZ4_streamHC_u* stream = LZ4NativeMethods.LZ4_createStreamHC();
+        try
+        {
+            LZ4NativeMethods.LZ4_resetStreamHC_fast(stream, level);
+            stream->internal_donotuse.favorDecSpeed = 1;
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                return LZ4NativeMethods.LZ4_compress_HC_continue(stream, s, d, src.Length, dst.Length);
+            }
+        }
+        finally
+        {
+            LZ4NativeMethods.LZ4_freeStreamHC(stream);
+        }
+    }
+
+    /// <summary>The benchmarks' native HC baseline : LZ4_compress_HC_extStateHC() on a state allocated once.</summary>
+    private static int NativeCompressHCReusedState(ReadOnlySpan<byte> src, Span<byte> dst, int level)
+    {
+        void* state = System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)LZ4NativeMethods.LZ4_sizeofStateHC(), 64);
+        try
+        {
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                // twice on the same state : the second call must not depend on the first
+                LZ4NativeMethods.LZ4_compress_HC_extStateHC(state, s, d, src.Length, dst.Length, level);
+                return LZ4NativeMethods.LZ4_compress_HC_extStateHC(state, s, d, src.Length, dst.Length, level);
+            }
+        }
+        finally
+        {
+            System.Runtime.InteropServices.NativeMemory.AlignedFree(state);
+        }
+    }
+
     private static void AssertRoundTrip(byte[] src, ReadOnlySpan<byte> compressed)
     {
         var decoded = NewGuardedBuffer(src.Length);
@@ -102,7 +181,7 @@ public class ValidationTests(ITestOutputHelper output)
 
         // native decoder agrees
         var decodedN = new byte[src.Length];
-        Assert.Equal(src.Length, LZ4Native.Decompress(compressed, decodedN));
+        Assert.Equal(src.Length, LZ4.Block.Decompress(compressed, decodedN, null!));
         Assert.True(src.AsSpan().SequenceEqual(decodedN), "native round trip mismatch");
     }
 
@@ -111,11 +190,11 @@ public class ValidationTests(ITestOutputHelper output)
     [Fact]
     public void NativeLibraryIsLoaded()
     {
-        output.WriteLine($"native lz4 version : {LZ4Native.LZ4_versionNumber()}");
-        Assert.True(LZ4Native.LZ4_versionNumber() >= 11000);
+        output.WriteLine($"native lz4 version : {LZ4.Version}");
+        Assert.True(LZ4.VersionNumber >= 11000);
         foreach (int s in new[] { -1, 0, 1, 1000, LZ4Codec.MaxInputSize, LZ4Codec.MaxInputSize + 1, int.MaxValue })
         {
-            Assert.Equal(LZ4Native.LZ4_compressBound(s), LZ4Codec.CompressBound(s));
+            Assert.Equal(LZ4NativeMethods.LZ4_compressBound(s), LZ4Codec.CompressBound(s));   // the public API throws out of range
         }
     }
 
@@ -136,7 +215,7 @@ public class ValidationTests(ITestOutputHelper output)
                 }
 
                 var expected = new byte[bound];
-                int expectedSize = LZ4Native.CompressFast(src, expected, accel);
+                int expectedSize = NativeCompressFast(src, expected, accel);
 
                 var actual = NewGuardedBuffer(bound);
                 int actualSize = LZ4Codec.Compress(src, actual.AsSpan(0, bound), accel);
@@ -161,13 +240,13 @@ public class ValidationTests(ITestOutputHelper output)
         {
             int bound = LZ4Codec.CompressBound(src.Length);
             var full = new byte[bound];
-            int fullSize = LZ4Native.CompressFast(src, full, 1);
+            int fullSize = LZ4.Block.Compress(src, full);
 
             var capacities = new SortedSet<int> { 0, 1, 2, fullSize - 1, fullSize, fullSize + 1, fullSize / 2, bound - 1 };
             foreach (int cap in capacities.Where(c => c >= 0 && c < bound))
             {
                 var expected = new byte[cap];
-                int expectedSize = LZ4Native.CompressFast(src, expected, 1);
+                int expectedSize = LZ4.Block.Compress(src, expected);
 
                 var actual = NewGuardedBuffer(cap);
                 int actualSize = LZ4Codec.Compress(src, actual.AsSpan(0, cap), 1);
@@ -206,7 +285,7 @@ public class ValidationTests(ITestOutputHelper output)
             {
                 int bound = LZ4Codec.CompressBound(src.Length);
                 var expected = new byte[bound];
-                int expectedSize = LZ4Native.CompressHC(src, expected, level);
+                int expectedSize = NativeCompressHC(src, expected, level);
 
                 var actual = NewGuardedBuffer(bound);
                 int actualSize = LZ4Codec.CompressHC(src, actual.AsSpan(0, bound), level);
@@ -236,7 +315,7 @@ public class ValidationTests(ITestOutputHelper output)
             {
                 int bound = LZ4Codec.CompressBound(src.Length);
                 var expected = new byte[bound];
-                int expectedSize = LZ4Native.CompressHCFavorDecSpeed(src, expected, level);
+                int expectedSize = NativeCompressHCFavorDecSpeed(src, expected, level);
                 var actual = new byte[bound];
                 int actualSize = LZ4Codec.CompressHC(src, actual, level, favorDecompressionSpeed: true);
 
@@ -260,8 +339,8 @@ public class ValidationTests(ITestOutputHelper output)
             int bound = LZ4Codec.CompressBound(src.Length);
             var a = new byte[bound];
             var b = new byte[bound];
-            int sa = LZ4Native.CompressHC(src, a, level);
-            int sb = LZ4Native.CompressHCReusedState(src, b, level);
+            int sa = NativeCompressHC(src, a, level);
+            int sb = NativeCompressHCReusedState(src, b, level);
             Assert.Equal(sa, sb);
             Assert.True(a.AsSpan(0, sa).SequenceEqual(b.AsSpan(0, sb)));
         }
@@ -282,12 +361,12 @@ public class ValidationTests(ITestOutputHelper output)
             {
                 int bound = LZ4Codec.CompressBound(src.Length);
                 var full = new byte[bound];
-                int fullSize = LZ4Native.CompressHC(src, full, level);
+                int fullSize = NativeCompressHC(src, full, level);
                 var capacities = new SortedSet<int> { 0, 1, 2, fullSize - 1, fullSize, fullSize + 1, fullSize / 2, bound - 1 };
                 foreach (int cap in capacities.Where(c => c >= 0 && c < bound))
                 {
                     var expected = new byte[cap];
-                    int expectedSize = LZ4Native.CompressHC(src, expected, level);
+                    int expectedSize = NativeCompressHC(src, expected, level);
                     var actual = NewGuardedBuffer(cap);
                     int actualSize = LZ4Codec.CompressHC(src, actual.AsSpan(0, cap), level);
 
@@ -309,7 +388,7 @@ public class ValidationTests(ITestOutputHelper output)
     {
         var expected = NewGuardedBuffer(capacity);
         var actual = NewGuardedBuffer(capacity);
-        int expectedR = LZ4Native.Decompress(compressed, expected.AsSpan(0, capacity));
+        int expectedR = NativeDecompress(compressed, expected.AsSpan(0, capacity));   // its return code : the public API throws
         int actualR = LZ4Codec.Decompress(compressed, actual.AsSpan(0, capacity));
         Assert.True(expectedR == actualR, $"{what} : native returned {expectedR}, managed {actualR}");
         AssertGuard(actual, capacity, what);
@@ -328,7 +407,7 @@ public class ValidationTests(ITestOutputHelper output)
             foreach (bool hc in new[] { false, true })
             {
                 byte[] compressed = new byte[LZ4Codec.CompressBound(src.Length)];
-                int cSize = hc ? LZ4Native.CompressHC(src, compressed, 9) : LZ4Native.CompressFast(src, compressed, 1);
+                int cSize = hc ? NativeCompressHC(src, compressed, 9) : LZ4.Block.Compress(src, compressed);
                 compressed = compressed.AsSpan(0, cSize).ToArray();
 
                 var capacities = new SortedSet<int> { 0, 1, src.Length - 1, src.Length, src.Length + 1, src.Length + 100, src.Length / 2, src.Length - 13, src.Length - 64 };
@@ -354,7 +433,7 @@ public class ValidationTests(ITestOutputHelper output)
             }
 
             byte[] compressed = new byte[LZ4Codec.CompressBound(src.Length)];
-            int cSize = LZ4Native.CompressFast(src, compressed, 1);
+            int cSize = LZ4.Block.Compress(src, compressed);
             compressed = compressed.AsSpan(0, cSize).ToArray();
 
             for (int iter = 0; iter < 60; iter++)
@@ -468,12 +547,12 @@ public class ValidationTests(ITestOutputHelper output)
             int e, a;
             if (mode == 0)
             {
-                e = LZ4Native.CompressFast(src, expected, param);
+                e = NativeCompressFast(src, expected, param);
                 a = LZ4Codec.Compress(src, actual, param);
             }
             else
             {
-                e = LZ4Native.CompressHC(src, expected, param);
+                e = NativeCompressHC(src, expected, param);
                 a = LZ4Codec.CompressHC(src, actual, param);
             }
 

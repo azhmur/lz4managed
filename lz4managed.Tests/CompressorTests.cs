@@ -73,7 +73,7 @@ public class CompressorTests(ITestOutputHelper output)
         int count = 0;
         foreach (byte[] src in Samples(maxSize))
         {
-            byte[] expected = LZ4Native.CompressFrameToArray(src, options);
+            byte[] expected = NativeFrames.Compress(src, options);
             foreach (int maxPiece in new[] { 100_000, 7000 })
             {
                 compressor.Reset(options, options.ContentSize || rng.Next(2) == 0 ? src.Length : -1);   // reused
@@ -163,7 +163,7 @@ public class CompressorTests(ITestOutputHelper output)
         {
             foreach (byte[] src in Samples(1 << 21))
             {
-                byte[] expected = LZ4Native.CompressFrameToArray(src, options);
+                byte[] expected = NativeFrames.Compress(src, options);
                 foreach (int[] sizes in new[] { new[] { int.MaxValue }, new[] { 1000, 1, 70_000 } })
                 {
                     var writer = new ArrayBufferWriter<byte>();
@@ -193,7 +193,7 @@ public class CompressorTests(ITestOutputHelper output)
             new() { IndependentBlocks = true },                    // independent, unknown size : direct
         })
         {
-            byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+            byte[] frame = NativeFrames.Compress(src, options);
             foreach (long max in new long[] { 0, 1, 65535, 65536, 65537, 299_999 })
             {
                 var writer = new ArrayBufferWriter<byte>();
@@ -222,7 +222,7 @@ public class CompressorTests(ITestOutputHelper output)
     [Fact]
     public void TryGetFrameInfo_DoesNotThrow()
     {
-        byte[] frame = LZ4Native.CompressFrameToArray(TestData.Text(1000, 1), new LZ4FrameOptions { ContentSize = true, DictionaryId = 9 });
+        byte[] frame = NativeFrames.Compress(TestData.Text(1000, 1), new LZ4FrameOptions { ContentSize = true, DictionaryId = 9 });
         Assert.True(LZ4Frame.TryGetFrameInfo(frame, out LZ4FrameInfo? info));
         Assert.Equal(1000UL, info.ContentSize);
         Assert.Equal(9U, info.DictionaryId);
@@ -246,7 +246,7 @@ public class CompressorTests(ITestOutputHelper output)
         {
             foreach (byte[] src in Samples(1 << 21))
             {
-                byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+                byte[] frame = NativeFrames.Compress(src, options);
                 byte[] next = [.. frame, .. TestData.Random(30, 1)];   // followed by other data
 
                 // whole buffer, then growing buffers with a resumed position : never beyond the frame, the same end
@@ -289,7 +289,7 @@ public class CompressorTests(ITestOutputHelper output)
     [Fact]
     public void TryFindFrameEnd_InvalidFrames_Throw()
     {
-        byte[] frame = LZ4Native.CompressFrameToArray(TestData.Text(100_000, 2), LZ4FrameOptions.Default);
+        byte[] frame = NativeFrames.Compress(TestData.Text(100_000, 2), LZ4FrameOptions.Default);
         Assert.Throws<InvalidDataException>(() => LZ4Frame.TryFindFrameEnd(new ReadOnlySequence<byte>(TestData.Random(20, 1)), out _));
 
         byte[] badHeader = (byte[])frame.Clone();

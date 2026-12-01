@@ -97,7 +97,7 @@ public class DecompressorTests(ITestOutputHelper output)
             foreach (int size in new[] { 0, 1, 1000, 65536, 70_000, 300_000, (1 << 20) + 7 })
             {
                 byte[] src = TestData.Compressible(size, size, 0.6);
-                byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+                byte[] frame = NativeFrames.Compress(src, options);
                 byte[] input = [.. s_skippable, .. frame, .. frame];
                 foreach (var (maxPiece, maxDestination) in new[] { (100_000, 200_000), (7000, 100), (1 << 22, 1 << 22), (30, 40) })
                 {
@@ -140,7 +140,7 @@ public class DecompressorTests(ITestOutputHelper output)
             foreach (int size in new[] { 10, 1000, 70_000, 300_000 })
             {
                 byte[] src = TestData.Text(size, size);
-                byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+                byte[] frame = NativeFrames.Compress(src, options);
                 for (int iter = 0; iter < 40; iter++)
                 {
                     byte[] corrupted = (byte[])frame.Clone();
@@ -161,7 +161,7 @@ public class DecompressorTests(ITestOutputHelper output)
                     }
 
                     var expected = new byte[size + (4 << 20) + 64];
-                    int expectedSize = LZ4Native.DecompressFrames(corrupted, expected, out string? nativeError);
+                    int expectedSize = NativeFrames.Decompress(corrupted, expected, out string? nativeError);
 
                     decompressor.Reset();
                     byte[]? actual;
@@ -202,7 +202,7 @@ public class DecompressorTests(ITestOutputHelper output)
         byte[] src = TestData.Text(300_000, 4);
         foreach (var options in new LZ4FrameOptions[] { new() { ContentSize = true }, LZ4FrameOptions.Default, new() { IndependentBlocks = true } })
         {
-            byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+            byte[] frame = NativeFrames.Compress(src, options);
             using var capped = new LZ4FrameDecompressor(maxDecompressedSize: 100_000);
             var writer = new ArrayBufferWriter<byte>();
             Assert.Throws<InvalidDataException>(() => capped.Decompress(frame, writer));
@@ -296,7 +296,7 @@ public class DecompressorTests(ITestOutputHelper output)
     [Fact]
     public void FrameInfo_And_Progress()
     {
-        byte[] frame = LZ4Native.CompressFrameToArray(TestData.Text(100_000, 1), new LZ4FrameOptions { ContentSize = true });
+        byte[] frame = NativeFrames.Compress(TestData.Text(100_000, 1), new LZ4FrameOptions { ContentSize = true });
         using var decompressor = new LZ4FrameDecompressor();
         Assert.False(decompressor.FrameInProgress);
         Assert.Equal(OperationStatus.NeedMoreData, decompressor.Decompress(frame.AsSpan(0, 2), new byte[10], out _, out _));

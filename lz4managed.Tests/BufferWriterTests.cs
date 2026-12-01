@@ -99,7 +99,7 @@ public class BufferWriterTests(ITestOutputHelper output)
         int count = 0;
         foreach (byte[] src in Samples(maxSize))
         {
-            byte[] expected = LZ4Native.CompressFrameToArray(src, options);
+            byte[] expected = NativeFrames.Compress(src, options);
 
             var writer = new StrictWriter();
             int size = LZ4Frame.Compress(src, writer, options);
@@ -151,8 +151,8 @@ public class BufferWriterTests(ITestOutputHelper output)
     private static void AssertSameDecode(byte[] frames, int capacity, string what)
     {
         var expected = new byte[capacity];
-        int expectedSize = LZ4Native.DecompressFrames(frames, expected, out string? nativeError);
-        Assert.False(nativeError?.Contains("destination too small") == true, $"{what} : capacity too small for native");
+        int expectedSize = NativeFrames.Decompress(frames, expected, out string? nativeError);
+        Assert.False(nativeError?.Contains("too small", StringComparison.OrdinalIgnoreCase) == true, $"{what} : capacity too small for native");
 
         foreach (bool strict in new[] { true, false })
         {
@@ -189,7 +189,7 @@ public class BufferWriterTests(ITestOutputHelper output)
         {
             foreach (byte[] src in Samples(options.CompressionLevel > 2 ? 300_000 : int.MaxValue))
             {
-                byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+                byte[] frame = NativeFrames.Compress(src, options);
                 AssertSameDecode(frame, src.Length + 64, $"{options} size={src.Length}");
                 count++;
             }
@@ -205,7 +205,7 @@ public class BufferWriterTests(ITestOutputHelper output)
         byte[] src = TestData.Compressible(3 << 20, 5, 0.6);
         foreach (var options in new LZ4FrameOptions[] { new() { ContentChecksum = true }, new() { BlockSize = LZ4FrameBlockSize.Max1MB } })
         {
-            byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+            byte[] frame = NativeFrames.Compress(src, options);
             var writer = new StrictWriter();
             Assert.Equal(src.Length, LZ4Frame.Decompress(frame, writer));
             Assert.True(src.AsSpan().SequenceEqual(writer.WrittenData));
@@ -216,10 +216,10 @@ public class BufferWriterTests(ITestOutputHelper output)
     [Fact]
     public void Decompress_ConcatenatedAndSkippableFrames_MatchNative()
     {
-        byte[] a = LZ4Native.CompressFrameToArray(TestData.Text(200_000, 1), s_decodeProfiles[0]);
-        byte[] b = LZ4Native.CompressFrameToArray(TestData.Compressible(70_000, 2, 0.6), s_decodeProfiles[3]);
-        byte[] c = LZ4Native.CompressFrameToArray(TestData.Text(300_000, 3), s_decodeProfiles[2]);
-        byte[] empty = LZ4Native.CompressFrameToArray([], s_decodeProfiles[3]);
+        byte[] a = NativeFrames.Compress(TestData.Text(200_000, 1), s_decodeProfiles[0]);
+        byte[] b = NativeFrames.Compress(TestData.Compressible(70_000, 2, 0.6), s_decodeProfiles[3]);
+        byte[] c = NativeFrames.Compress(TestData.Text(300_000, 3), s_decodeProfiles[2]);
+        byte[] empty = NativeFrames.Compress([], s_decodeProfiles[3]);
         byte[] skippable = [0x5A, 0x2A, 0x4D, 0x18, 5, 0, 0, 0, 1, 2, 3, 4, 5];
         byte[][] streams =
         [
@@ -245,7 +245,7 @@ public class BufferWriterTests(ITestOutputHelper output)
             foreach (int size in new[] { 0, 10, 1000, 70_000, 300_000 })
             {
                 byte[] src = TestData.Text(size, size);
-                byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+                byte[] frame = NativeFrames.Compress(src, options);
                 for (int iter = 0; iter < 40; iter++)
                 {
                     byte[] corrupted = (byte[])frame.Clone();
@@ -278,7 +278,7 @@ public class BufferWriterTests(ITestOutputHelper output)
     /// <summary>A native frame of <paramref name="src"/> with a content size, whose content size is replaced.</summary>
     private static byte[] WithContentSize(byte[] src, ulong contentSize, LZ4FrameOptions options)
     {
-        byte[] frame = LZ4Native.CompressFrameToArray(src, options with { ContentSize = true });
+        byte[] frame = NativeFrames.Compress(src, options with { ContentSize = true });
         BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(6), contentSize);
         int headerSize = 7 + 8 + (options.DictionaryId != 0 ? 4 : 0);
         frame[headerSize - 1] = (byte)(XxHash32.HashToUInt32(frame.AsSpan(4, headerSize - 5), 0) >> 8);
@@ -345,8 +345,8 @@ public class BufferWriterTests(ITestOutputHelper output)
     public void Decompress_Error_KeepsPreviousFrames()
     {
         byte[] a = TestData.Text(100_000, 1);
-        byte[] valid = LZ4Native.CompressFrameToArray(a, new LZ4FrameOptions { ContentSize = true });
-        byte[] truncated = LZ4Native.CompressFrameToArray(a, LZ4FrameOptions.Default)[..^10];
+        byte[] valid = NativeFrames.Compress(a, new LZ4FrameOptions { ContentSize = true });
+        byte[] truncated = NativeFrames.Compress(a, LZ4FrameOptions.Default)[..^10];
         var writer = new ArrayBufferWriter<byte>();
         Assert.Throws<InvalidDataException>(() => LZ4Frame.Decompress([.. valid, .. truncated], writer));
         Assert.True(writer.WrittenSpan[..a.Length].SequenceEqual(a));

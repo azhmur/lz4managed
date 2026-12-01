@@ -94,7 +94,7 @@ public class StreamTests(ITestOutputHelper output)
         int count = 0;
         foreach (byte[] data in Samples(Math.Min(maxSize, 1 << 21)))
         {
-            byte[] expected = LZ4Native.CompressFrameToArray(data, options);
+            byte[] expected = NativeFrames.Compress(data, options);
             foreach (var (pattern, nextSize) in WritePatterns(data.Length))
             {
                 byte[] actual = CompressWithStream(data, options, nextSize, data.Length, declareSize: options.ContentSize);
@@ -120,7 +120,7 @@ public class StreamTests(ITestOutputHelper output)
         // 15 MB : the window slides over many blocks (HC : its history follows the chains' lazy insertion)
         byte[] data = s_corelib.Value;
         var options = new LZ4FrameOptions { CompressionLevel = level, BlockSize = blockSize, ContentChecksum = true };
-        byte[] expected = LZ4Native.CompressFrameToArray(data, options);
+        byte[] expected = NativeFrames.Compress(data, options);
         byte[] actual = CompressWithStream(data, options, (_, rng) => 1 + rng.Next(1 << 20), 1, declareSize: false);
         Assert.True(expected.AsSpan().SequenceEqual(actual),
             $"level={level} {blockSize} : first difference at {expected.AsSpan().CommonPrefixLength(actual)} of {expected.Length}");
@@ -133,7 +133,7 @@ public class StreamTests(ITestOutputHelper output)
         byte[] data = TestData.Text(3_000_000, 9);
         foreach (var options in new LZ4FrameOptions[] { LZ4FrameOptions.Default, new() { CompressionLevel = 9, ContentChecksum = true, BlockChecksum = true } })
         {
-            byte[] expected = LZ4Native.CompressFrameToArray(data, options);
+            byte[] expected = NativeFrames.Compress(data, options);
             var rng = new Random(3);
             using var ms = new MemoryStream();
             await using (var encoder = new LZ4FrameEncoderStream(ms, options, leaveOpen: true))
@@ -262,7 +262,7 @@ public class StreamTests(ITestOutputHelper output)
             var options = (LZ4FrameOptions)profile[1];
             foreach (byte[] data in Samples(Math.Min((int)profile[2], 1 << 20)))
             {
-                byte[] frame = LZ4Native.CompressFrameToArray(data, options);
+                byte[] frame = NativeFrames.Compress(data, options);
                 Assert.True(data.AsSpan().SequenceEqual(DecompressWithStream(frame, data.Length, 70_000)), $"{profile[0]} size={data.Length}");
                 count++;
             }
@@ -279,10 +279,10 @@ public class StreamTests(ITestOutputHelper output)
         byte[] skippable = [0x51, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 7, 8, 9];
         byte[] frames =
         [
-            .. LZ4Native.CompressFrameToArray(a, new LZ4FrameOptions { ContentChecksum = true }),
+            .. NativeFrames.Compress(a, new LZ4FrameOptions { ContentChecksum = true }),
             .. skippable,
-            .. LZ4Native.CompressFrameToArray([], LZ4FrameOptions.Default),
-            .. LZ4Native.CompressFrameToArray(b, new LZ4FrameOptions { IndependentBlocks = true, BlockChecksum = true, ContentSize = true }),
+            .. NativeFrames.Compress([], LZ4FrameOptions.Default),
+            .. NativeFrames.Compress(b, new LZ4FrameOptions { IndependentBlocks = true, BlockChecksum = true, ContentSize = true }),
         ];
         await using var decoder = new LZ4FrameDecoderStream(new MemoryStream(frames));
         using var result = new MemoryStream();
@@ -298,7 +298,7 @@ public class StreamTests(ITestOutputHelper output)
     public async Task DecoderStream_IndependentUncompressedBlock_ReadsDirectlyIntoCallerBuffer(bool useAsync)
     {
         byte[] expected = TestData.Random(64 * 1024, 17);
-        byte[] frame = LZ4Native.CompressFrameToArray(expected,
+        byte[] frame = NativeFrames.Compress(expected,
             new LZ4FrameOptions { IndependentBlocks = true, ContentSize = true, BlockChecksum = true, ContentChecksum = true });
         byte[] destination = new byte[expected.Length];
         using var source = new ReadDestinationStream(frame, destination);
@@ -315,7 +315,7 @@ public class StreamTests(ITestOutputHelper output)
     public void DecoderStream_DirectRead_RejectsBadBlockChecksum()
     {
         byte[] data = TestData.Random(4096, 17);
-        byte[] frame = LZ4Native.CompressFrameToArray(data,
+        byte[] frame = NativeFrames.Compress(data,
             new LZ4FrameOptions { IndependentBlocks = true, BlockChecksum = true });
         int checksumOffset = LZ4Frame.GetFrameInfo(frame).HeaderSize + sizeof(uint) + data.Length;
         frame[checksumOffset] ^= 1;
@@ -395,7 +395,7 @@ public class StreamTests(ITestOutputHelper output)
             foreach (int size in new[] { 10, 1000, 70_000, 300_000 })
             {
                 byte[] data = TestData.Text(size, size);
-                byte[] frame = LZ4Native.CompressFrameToArray(data, options);
+                byte[] frame = NativeFrames.Compress(data, options);
                 for (int iter = 0; iter < 40; iter++)
                 {
                     byte[] corrupted = (byte[])frame.Clone();
@@ -412,7 +412,7 @@ public class StreamTests(ITestOutputHelper output)
                             break;
                     }
 
-                    int expected = LZ4Native.DecompressFrames(corrupted, new byte[size + 64], out string? nativeError);
+                    int expected = NativeFrames.Decompress(corrupted, new byte[size + 64], out string? nativeError);
                     byte[]? actual;
                     try
                     {
@@ -443,7 +443,7 @@ public class StreamTests(ITestOutputHelper output)
         byte[] data = TestData.Compressible(10_000_000, 77, 0.5);
         var options = new LZ4FrameOptions { BlockSize = LZ4FrameBlockSize.Max1MB, ContentChecksum = true, BlockChecksum = true };
         byte[] frame = CompressWithStream(data, options, (_, rng) => 1 + rng.Next(3_000_000), 5, declareSize: false);
-        Assert.True(LZ4Native.CompressFrameToArray(data, options).AsSpan().SequenceEqual(frame));
+        Assert.True(NativeFrames.Compress(data, options).AsSpan().SequenceEqual(frame));
         Assert.True(data.AsSpan().SequenceEqual(DecompressWithStream(frame, 6, 2_000_000)));
     }
 }

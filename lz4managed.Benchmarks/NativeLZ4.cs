@@ -11,6 +11,9 @@ namespace LZ4Managed.Benchmarks;
 /// </summary>
 internal static unsafe class NativeLZ4
 {
+    [ThreadStatic]
+    private static nint t_hcState;
+
     /// <summary>LZ4.Block.Compress() (LZ4_compress_default) at acceleration 1, LZ4_compress_fast() otherwise.</summary>
     public static int CompressFast(ReadOnlySpan<byte> src, Span<byte> dst, int acceleration)
     {
@@ -30,8 +33,19 @@ internal static unsafe class NativeLZ4
     /// LZ4_compress_HC_extStateHC() on a per-thread state allocated once : same output as LZ4_compress_HC(), without its
     /// per-call state allocation. The state is initialized (zeroed) per call, the work the managed side does.
     /// </summary>
-    public static int CompressHC(ReadOnlySpan<byte> src, Span<byte> dst, int level) =>
-        Reference.LZ4Native.CompressHCReusedState(src, dst, level);
+    public static int CompressHC(ReadOnlySpan<byte> src, Span<byte> dst, int level)
+    {
+        if (t_hcState == 0)
+        {
+            t_hcState = (nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)LZ4NativeMethods.LZ4_sizeofStateHC(), 64);
+        }
+
+        fixed (byte* s = src)
+        fixed (byte* d = dst)
+        {
+            return LZ4NativeMethods.LZ4_compress_HC_extStateHC((void*)t_hcState, s, d, src.Length, dst.Length, level);
+        }
+    }
 
     /// <summary>LZ4.Block.Decompress() (LZ4_decompress_safe).</summary>
     public static int Decompress(ReadOnlySpan<byte> src, Span<byte> dst) => LZ4.Block.Decompress(src, dst, null!);

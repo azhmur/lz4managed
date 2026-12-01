@@ -219,7 +219,7 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 | `lz4managed/LZ4FrameEncoderStream.cs`, `LZ4FrameDecoderStream.cs` | frame streams |
 | `lz4managed/Internal/LZ4FrameDecoder.cs` | frame decoder, with the checks of `LZ4F_decompress()` |
 | `System.IO.Hashing.XxHash32` | standard XXH32 implementation for frame checksums |
-| `shared/` | native reference calls (NativeCompressions.LZ4 raw bindings), test data generators |
+| `shared/` | test data generators |
 | `lz4managed.Tests/` | validation of the managed port against native lz4 from NativeCompressions.LZ4 (xunit) |
 | `lz4managed.Benchmarks/` | throughput comparison managed vs native (NativeCompressions.LZ4 package) |
 
@@ -227,10 +227,13 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 
 The tests and benchmarks require only the .NET 11 SDK (x64). Both compare against native lz4 from the
 [NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4) NuGet package (lz4 v1.11.1), the
-native lz4 that .NET applications use. A few lz4 functions the tests need are not exported by the package's library
-(`LZ4_favorDecompressionSpeed`, `LZ4_setCompressionLevel`, `LZ4_compress_HC_extStateHC_fastReset`); `shared/LZ4Native.cs`
-reaches the same results through exported functions and the package's state structs. The `lz4` submodule provides
-the lz4 sources used as test and benchmark data.
+native lz4 that .NET applications use. The tests use its public `LZ4` class for frames (`lz4managed.Tests/NativeFrames.cs`
+converts the options) and block decoding. Its raw bindings (`LZ4NativeMethods`) cover what the public API lacks: block
+compression at an acceleration other than 1, at HC levels and with a dictionary, and native return codes where the
+public API throws. A few lz4 functions are not exported by the package's library (`LZ4_favorDecompressionSpeed`,
+`LZ4_setCompressionLevel`, `LZ4_compress_HC_extStateHC_fastReset`); the tests reach the same results through exported
+functions and the package's state structs. The `lz4` submodule provides the lz4 sources used as test and benchmark
+data.
 
 ```
 git submodule update --init

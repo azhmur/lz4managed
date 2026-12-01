@@ -87,10 +87,10 @@ public class FrameValidationTests(ITestOutputHelper output)
         foreach (byte[] src in Samples(maxSize))
         {
             int bound = LZ4Frame.MaxCompressedSize(src.Length, options);
-            Assert.Equal(LZ4Native.CompressFrameBound(src.Length, options), bound);
+            Assert.Equal(NativeFrames.Bound(src.Length, options), bound);
 
             var expected = new byte[bound];
-            int expectedSize = LZ4Native.CompressFrame(src, expected, options);
+            int expectedSize = NativeFrames.Compress(src, expected, options);
             var actual = new byte[bound];
             int actualSize = LZ4Frame.Compress(src, actual, options);
 
@@ -103,7 +103,7 @@ public class FrameValidationTests(ITestOutputHelper output)
             byte[] decoded = LZ4Frame.Decompress(actual.AsSpan(0, actualSize));
             Assert.True(src.AsSpan().SequenceEqual(decoded), $"{profile} size={src.Length} : round trip mismatch");
             var nativeDecoded = new byte[src.Length + 1];
-            Assert.Equal(src.Length, LZ4Native.DecompressFrames(actual.AsSpan(0, actualSize), nativeDecoded, out _));
+            Assert.Equal(src.Length, NativeFrames.Decompress(actual.AsSpan(0, actualSize), nativeDecoded, out _));
             count++;
         }
 
@@ -123,12 +123,12 @@ public class FrameValidationTests(ITestOutputHelper output)
             {
                 int bound = LZ4Frame.MaxCompressedSize(src.Length, options);
                 var full = new byte[bound];
-                int fullSize = LZ4Native.CompressFrame(src, full, options);
+                int fullSize = NativeFrames.Compress(src, full, options);
                 var capacities = new SortedSet<int> { 0, 6, 7, 10, 11, fullSize - 9, fullSize - 5, fullSize - 4, fullSize - 1, fullSize, fullSize / 2, bound - 1 };
                 foreach (int cap in capacities.Where(c => c >= 0 && c <= bound))
                 {
                     var expected = new byte[cap];
-                    int expectedSize = LZ4Native.CompressFrame(src, expected, options);
+                    int expectedSize = NativeFrames.Compress(src, expected, options);
                     var actual = new byte[cap];
                     int actualSize = LZ4Frame.Compress(src, actual, options);
                     Assert.True(Math.Max(expectedSize, 0) == actualSize,
@@ -155,7 +155,7 @@ public class FrameValidationTests(ITestOutputHelper output)
         {
             var expected = new byte[LZ4Frame.MaxCompressedSize(src.Length, options)];
             var actual = new byte[expected.Length];
-            int expectedSize = LZ4Native.CompressFrame(src, expected, options);
+            int expectedSize = NativeFrames.Compress(src, expected, options);
             int actualSize = LZ4Frame.Compress(src, actual, options);
             Assert.Equal(expectedSize, actualSize);
             Assert.True(expected.AsSpan(0, expectedSize).SequenceEqual(actual.AsSpan(0, actualSize)), $"{options} : frame differs");
@@ -178,7 +178,7 @@ public class FrameValidationTests(ITestOutputHelper output)
     private static void AssertSameDecode(byte[] frames, int capacity, string what)
     {
         var expected = new byte[capacity];
-        int expectedSize = LZ4Native.DecompressFrames(frames, expected, out string? nativeError);
+        int expectedSize = NativeFrames.Decompress(frames, expected, out string? nativeError);
 
         var actual = new byte[capacity];
         int actualSize;
@@ -213,9 +213,9 @@ public class FrameValidationTests(ITestOutputHelper output)
     [Fact]
     public void Decompress_ConcatenatedAndSkippableFrames_MatchNative()
     {
-        byte[] a = LZ4Native.CompressFrameToArray(Generate("text", 200_000, 1), s_decodeProfiles[0]);
-        byte[] b = LZ4Native.CompressFrameToArray(Generate("compressible", 70_000, 2), s_decodeProfiles[2]);
-        byte[] empty = LZ4Native.CompressFrameToArray([], s_decodeProfiles[2]);
+        byte[] a = NativeFrames.Compress(Generate("text", 200_000, 1), s_decodeProfiles[0]);
+        byte[] b = NativeFrames.Compress(Generate("compressible", 70_000, 2), s_decodeProfiles[2]);
+        byte[] empty = NativeFrames.Compress([], s_decodeProfiles[2]);
         byte[] skippable = [0x5A, 0x2A, 0x4D, 0x18, 5, 0, 0, 0, 1, 2, 3, 4, 5];
         byte[] skippableEmpty = [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0];
         byte[][] streams =
@@ -244,7 +244,7 @@ public class FrameValidationTests(ITestOutputHelper output)
                 foreach (int size in new[] { 0, 10, 1000, 65536, 150_000 })
                 {
                     byte[] src = Generate(kind, size, size);
-                    byte[] frame = LZ4Native.CompressFrameToArray(src, options);
+                    byte[] frame = NativeFrames.Compress(src, options);
                     AssertSameDecode(frame, size + 64, $"{kind} {size} valid");
 
                     for (int iter = 0; iter < 40; iter++)
@@ -280,7 +280,7 @@ public class FrameValidationTests(ITestOutputHelper output)
     public void Decompress_CraftedBlocks_MatchNative()
     {
         // frame header (independent blocks, 64 KB, no checksum) followed by crafted blocks
-        byte[] header = LZ4Native.CompressFrameToArray([], new LZ4FrameOptions { IndependentBlocks = true })[..7];
+        byte[] header = NativeFrames.Compress([], new LZ4FrameOptions { IndependentBlocks = true })[..7];
         byte[] Frame(params byte[][] blocks) => [.. header, .. blocks.SelectMany(b => b), 0, 0, 0, 0];
         byte[] Block(uint headerValue, params byte[] data) => [.. BitConverter.GetBytes(headerValue), .. data];
 
@@ -306,7 +306,7 @@ public class FrameValidationTests(ITestOutputHelper output)
     public void Decompress_RandomGarbage_MatchesNative()
     {
         var rng = new Random(99);
-        byte[] header = LZ4Native.CompressFrameToArray([], LZ4FrameOptions.Default)[..7];
+        byte[] header = NativeFrames.Compress([], LZ4FrameOptions.Default)[..7];
         for (int i = 0; i < 3000; i++)
         {
             byte[] garbage = TestData.Random(rng.Next(300), i);
@@ -372,7 +372,7 @@ public class FrameValidationTests(ITestOutputHelper output)
     {
         Assert.Equal(0x02CC5D05U, XxHash32.HashToUInt32([], 0));
         // header checksum of a default frame : XXH32(FLG BD) >> 8, as written by native
-        byte[] frame = LZ4Native.CompressFrameToArray([], LZ4FrameOptions.Default);
+        byte[] frame = NativeFrames.Compress([], LZ4FrameOptions.Default);
         Assert.Equal(frame[6], (byte)(XxHash32.HashToUInt32(frame.AsSpan(4, 2), 0) >> 8));
         Assert.Equal(0x184D2204U, BinaryPrimitives.ReadUInt32LittleEndian(frame));
     }

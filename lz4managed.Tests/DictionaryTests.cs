@@ -1,5 +1,6 @@
 using System.Buffers;
 using LZ4Managed.Reference;
+using NativeCompressions.Interop;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -9,8 +10,65 @@ namespace LZ4Managed.Tests;
 /// Validates dictionaries against the native implementation : blocks (LZ4_decompress_safe_usingDict()) and frames
 /// (LZ4F_compressFrame_usingCDict(), LZ4F_decompress_usingDict()) decode the same in every managed path.
 /// </summary>
-public class DictionaryTests(ITestOutputHelper output)
+public unsafe class DictionaryTests(ITestOutputHelper output)
 {
+    // ------------------------------------------------------------------ native block operations the public API of NativeCompressions lacks
+
+    /// <summary>A block compressed with a dictionary : LZ4_loadDictSlow() then LZ4_compress_fast_continue().</summary>
+    private static int NativeCompressFastUsingDict(ReadOnlySpan<byte> src, Span<byte> dst, ReadOnlySpan<byte> dict, int acceleration)
+    {
+        LZ4_stream_u* stream = LZ4NativeMethods.LZ4_createStream();
+        try
+        {
+            fixed (byte* k = dict)
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                LZ4NativeMethods.LZ4_loadDictSlow(stream, k, dict.Length);
+                return LZ4NativeMethods.LZ4_compress_fast_continue(stream, s, d, src.Length, dst.Length, acceleration);
+            }
+        }
+        finally
+        {
+            LZ4NativeMethods.LZ4_freeStream(stream);
+        }
+    }
+
+    /// <summary>
+    /// A block compressed with a dictionary at an HC level : LZ4_loadDictHC() then LZ4_compress_HC_continue().
+    /// The level is set by LZ4_resetStreamHC_fast() on the fresh stream (LZ4_setCompressionLevel() is not exported).
+    /// </summary>
+    private static int NativeCompressHCUsingDict(ReadOnlySpan<byte> src, Span<byte> dst, ReadOnlySpan<byte> dict, int level)
+    {
+        LZ4_streamHC_u* stream = LZ4NativeMethods.LZ4_createStreamHC();
+        try
+        {
+            fixed (byte* k = dict)
+            fixed (byte* s = src)
+            fixed (byte* d = dst)
+            {
+                LZ4NativeMethods.LZ4_resetStreamHC_fast(stream, level);
+                LZ4NativeMethods.LZ4_loadDictHC(stream, k, dict.Length);
+                return LZ4NativeMethods.LZ4_compress_HC_continue(stream, s, d, src.Length, dst.Length);
+            }
+        }
+        finally
+        {
+            LZ4NativeMethods.LZ4_freeStreamHC(stream);
+        }
+    }
+
+    /// <summary>LZ4_decompress_safe_usingDict() : its return code (negative on error), where LZ4.Block.Decompress() throws.</summary>
+    private static int NativeDecompressUsingDict(ReadOnlySpan<byte> src, Span<byte> dst, ReadOnlySpan<byte> dict)
+    {
+        fixed (byte* s = src)
+        fixed (byte* d = dst)
+        fixed (byte* k = dict)
+        {
+            return LZ4NativeMethods.LZ4_decompress_safe_usingDict(s, d, src.Length, dst.Length, k, dict.Length);
+        }
+    }
+
     /// <summary>Dictionaries : tiny, small, partial, exactly 64 KB, larger than 64 KB (only the end is used).</summary>
     public static IEnumerable<byte[]> Dictionaries()
     {
@@ -50,8 +108,8 @@ public class DictionaryTests(ITestOutputHelper output)
                 {
                     var block = new byte[LZ4Codec.CompressBound(src.Length)];
                     int size = level < 2
-                        ? LZ4Native.CompressFastUsingDict(src, block, dict, 1)
-                        : LZ4Native.CompressHCUsingDict(src, block, dict, level);
+                        ? NativeCompressFastUsingDict(src, block, dict, 1)
+                        : NativeCompressHCUsingDict(src, block, dict, level);
                     Assert.True(size > 0);
                     block = block[..size];
 
@@ -77,7 +135,7 @@ public class DictionaryTests(ITestOutputHelper output)
                         int capacity = iter == 5 ? Math.Max(0, src.Length - 1 - rng.Next(10)) : src.Length + 20;
                         var expected = new byte[capacity];
                         var actual = new byte[capacity];
-                        int e = LZ4Native.DecompressUsingDict(corrupted, expected, dict);
+                        int e = NativeDecompressUsingDict(corrupted, expected, dict);
                         int a = LZ4Codec.Decompress(corrupted, actual, dict);
                         Assert.True(e == a, $"dict={dict.Length} size={src.Length} iter={iter} : native {e}, managed {a}");
                         if (a > 0)
@@ -104,7 +162,7 @@ public class DictionaryTests(ITestOutputHelper output)
             byte[] garbage = TestData.Random(rng.Next(200), i);
             var expected = new byte[1000];
             var actual = new byte[1000];
-            int e = LZ4Native.DecompressUsingDict(garbage, expected, dict);
+            int e = NativeDecompressUsingDict(garbage, expected, dict);
             int a = LZ4Codec.Decompress(garbage, actual, dict);
             Assert.True(e == a, $"garbage #{i} : native {e}, managed {a}");
             if (a > 0)
@@ -127,7 +185,7 @@ public class DictionaryTests(ITestOutputHelper output)
                 {
                     int bound = LZ4Codec.CompressBound(src.Length);
                     var expected = new byte[bound];
-                    int expectedSize = LZ4Native.CompressFastUsingDict(src, expected, dictContent, acceleration);
+                    int expectedSize = NativeCompressFastUsingDict(src, expected, dictContent, acceleration);
                     var actual = new byte[bound];
                     int actualSize = LZ4Codec.Compress(src, actual, dict, acceleration);
                     Assert.True(expectedSize == actualSize, $"dict={dictContent.Length} size={src.Length} accel={acceleration} : native {expectedSize}, managed {actualSize}");
@@ -144,7 +202,7 @@ public class DictionaryTests(ITestOutputHelper output)
 
                         var e = new byte[capacity];
                         var a = new byte[capacity];
-                        int es = LZ4Native.CompressFastUsingDict(src, e, dictContent, acceleration);
+                        int es = NativeCompressFastUsingDict(src, e, dictContent, acceleration);
                         int as_ = LZ4Codec.Compress(src, a, dict, acceleration);
                         Assert.True(es == as_ && e.AsSpan(0, es).SequenceEqual(a.AsSpan(0, as_)), $"dict={dictContent.Length} size={src.Length} cap={capacity}");
                     }
@@ -184,7 +242,7 @@ public class DictionaryTests(ITestOutputHelper output)
                 var options = profile with { Dictionary = new LZ4Dictionary(dictContent) };
                 foreach (byte[] src in Samples(int.MaxValue).Append(TestData.Text(1 << 20, 1000 + 40_000)).Append(TestData.Compressible((4 << 20) + 100, 3, 0.6)))
                 {
-                    byte[] expected = LZ4Native.CompressFrameUsingDict(src, profile, dictContent);
+                    byte[] expected = NativeFrames.Compress(src, profile, dictContent);
                     string what = $"{profile} dict={dictContent.Length} size={src.Length}";
 
                     byte[] actual = LZ4Frame.Compress(src, options);
@@ -205,7 +263,7 @@ public class DictionaryTests(ITestOutputHelper output)
 
                     // native decodes it, with the dictionary
                     var decoded = new byte[src.Length + 1];
-                    Assert.Equal(src.Length, LZ4Native.DecompressFrames(actual, decoded, out _, dictContent));
+                    Assert.Equal(src.Length, NativeFrames.Decompress(actual, decoded, out _, dictContent));
                     cases++;
                 }
             }
@@ -264,12 +322,12 @@ public class DictionaryTests(ITestOutputHelper output)
                 var dict = new LZ4Dictionary(dictContent);
                 foreach (byte[] src in Samples(options.CompressionLevel >= 10 ? 70_000 : int.MaxValue))
                 {
-                    byte[] frame = LZ4Native.CompressFrameUsingDict(src, options, dictContent);
+                    byte[] frame = NativeFrames.Compress(src, options, dictContent);
                     byte[] input = [.. frame, .. frame];   // each frame uses the dictionary
                     byte[] expected = [.. src, .. src];
 
                     var native = new byte[expected.Length];
-                    Assert.Equal(expected.Length, LZ4Native.DecompressFrames(input, native, out _, dictContent));
+                    Assert.Equal(expected.Length, NativeFrames.Decompress(input, native, out _, dictContent));
                     Assert.True(expected.AsSpan().SequenceEqual(native));
 
                     string what = $"{options} dict={dictContent.Length} size={src.Length}";
@@ -316,13 +374,13 @@ public class DictionaryTests(ITestOutputHelper output)
         {
             foreach (int size in new[] { 1000, 70_000 })
             {
-                byte[] frame = LZ4Native.CompressFrameUsingDict(TestData.Text(size, 1000 + 40_000), options, dictContent);
+                byte[] frame = NativeFrames.Compress(TestData.Text(size, 1000 + 40_000), options, dictContent);
                 for (int iter = 0; iter < 60; iter++)
                 {
                     byte[] corrupted = (byte[])frame.Clone();
                     corrupted[rng.Next(corrupted.Length)] ^= (byte)(1 << rng.Next(8));
                     var expected = new byte[size + 64];
-                    int e = LZ4Native.DecompressFrames(corrupted, expected, out string? nativeError, dictContent);
+                    int e = NativeFrames.Decompress(corrupted, expected, out string? nativeError, dictContent);
                     var actual = new byte[size + 64];
                     int a;
                     try
