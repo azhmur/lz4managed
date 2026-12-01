@@ -33,6 +33,16 @@ internal static unsafe class LZ4Fast
     {
     }
 
+    internal interface IModeDirective
+    {
+    }
+    internal struct NoDict : IModeDirective
+    {
+    }
+    internal struct Prefix : IModeDirective
+    {
+    }
+
     internal interface IOutputDirective
     {
     }
@@ -52,8 +62,10 @@ internal static unsafe class LZ4Fast
             return (ReadUnaligned<uint>(ref p) * 2654435761U) >> ((MINMATCH * 8) - (LZ4_HASHLOG + 1));
         }
         // LZ4_hash5 (64-bit, little endian)
-        const ulong prime5bytes = 889523592379UL;
-        return (uint)(((ReadUnaligned<ulong>(ref p) << 24) * prime5bytes) >> (64 - LZ4_HASHLOG));
+        // ((sequence << 24) * prime5bytes) == sequence * (prime5bytes << 24) (mod 2^64) : one shift less, and the load
+        // folds into the multiplication (as native compilers do)
+        const ulong prime5bytesShifted = 889523592379UL << 24;
+        return (uint)((ReadUnaligned<ulong>(ref p) * prime5bytesShifted) >> (64 - LZ4_HASHLOG));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -128,13 +140,13 @@ internal static unsafe class LZ4Fast
         if (srcSize < LZ4_64Klimit)
         {
             return notLimited
-                ? CompressGeneric<ByU16, NotLimited>(table, ref src, 0, 0, ref dst, srcSize, 0, acceleration)
-                : CompressGeneric<ByU16, LimitedOutput>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration);
+                ? CompressGeneric<ByU16, NotLimited, NoDict>(table, ref src, 0, 0, ref dst, srcSize, 0, acceleration)
+                : CompressGeneric<ByU16, LimitedOutput, NoDict>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration);
         }
 
         return notLimited
-            ? CompressGeneric<ByU32, NotLimited>(table, ref src, 0, 0, ref dst, srcSize, 0, acceleration)
-            : CompressGeneric<ByU32, LimitedOutput>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration);
+            ? CompressGeneric<ByU32, NotLimited, NoDict>(table, ref src, 0, 0, ref dst, srcSize, 0, acceleration)
+            : CompressGeneric<ByU32, LimitedOutput, NoDict>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration);
     }
 
     /// <summary>
@@ -164,7 +176,7 @@ internal static unsafe class LZ4Fast
             return 1;
         }
 
-        return CompressGeneric<ByU32, LimitedOutput>(hashTable, ref window, windowIndex, blockIndex, ref dst, blockSize, dstCapacity, acceleration);
+        return CompressGeneric<ByU32, LimitedOutput, Prefix>(hashTable, ref window, windowIndex, blockIndex, ref dst, blockSize, dstCapacity, acceleration);
     }
 
     /// <summary>
@@ -310,7 +322,7 @@ internal static unsafe class LZ4Fast
     {
         new Span<byte>(table, LZ4_HASHTABLESIZE).Clear();
         return srcSize >= ClearTableThreshold
-            ? CompressGeneric<ByU32, LimitedOutput>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration)
+            ? CompressGeneric<ByU32, LimitedOutput, NoDict>(table, ref src, 0, 0, ref dst, srcSize, dstCapacity, acceleration)
             : CompressDict<UsingExtDict, DictSmall>(table, 2 * DictIndex, ref src, srcSize, ref dst, dstCapacity, acceleration, ref NullRef<byte>(), 0, null, 0);
     }
 
@@ -734,11 +746,18 @@ internal static unsafe class LZ4Fast
     /// the prefix mode tests the distance before comparing candidates, noDict compares first : same result.
     /// Presumes inputSize > 0.
     /// </summary>
-    private static int CompressGeneric<TTable, TOut>(void* hashTable, ref byte @base, uint baseIndex, int startIndex, ref byte dest,
+    private static int CompressGeneric<TTable, TOut, TMode>(void* hashTable, ref byte @base, uint baseIndex, int startIndex, ref byte dest,
         int inputSize, int maxOutputSize, int acceleration)
         where TTable : struct, ITableType
         where TOut : struct, IOutputDirective
+        where TMode : struct, IModeDirective
     {
+        if (typeof(TMode) == typeof(NoDict))
+        {
+            baseIndex = 0;
+            startIndex = 0;
+        }
+
         bool limited = typeof(TOut) == typeof(LimitedOutput);
         bool byU16 = typeof(TTable) == typeof(ByU16);
 
@@ -779,12 +798,14 @@ internal static unsafe class LZ4Fast
                 nint forwardIp = ByteOffset(ref @base, ref ip) + (nint)baseIndex;
                 int step = 1;
                 int searchMatchNb = acceleration << LZ4_skipTrigger;
+                nint ipPos;
+                nint matchPos;
                 do
                 {
                     uint h = forwardH;
                     uint curIndex = (uint)forwardIp;
                     uint matchIndex = GetIndexOnHash<TTable>(h, hashTable);
-                    ip = ref Add(ref @base, forwardIp - (nint)baseIndex);
+                    ipPos = forwardIp - (nint)baseIndex;
                     forwardIp += step;
                     step = searchMatchNb++ >> LZ4_skipTrigger;
 
@@ -797,16 +818,34 @@ internal static unsafe class LZ4Fast
                     PutIndexOnHash<TTable>(curIndex, h, hashTable);
 
                     // byU16 with LZ4_DISTANCE_MAX == 65535 : distance can't be exceeded.
-                    // The distance is tested before the candidate is read (order of the prefix mode ; noDict compares first,
-                    // with the same result) : a candidate too far can precede base, where no reference can be formed.
+                    // A match must be within the distance and equal : the result is the same in either order.
+                    // noDict : every candidate is a position of the input, so it is read first and the distance is tested
+                    // only on equality, off the hot path (as native compilers arrange it).
+                    // prefix mode : the distance is tested first, a candidate too far can precede base, where no
+                    // reference can be formed.
+                    matchPos = (nint)matchIndex - (nint)baseIndex;
+                    if (typeof(TMode) == typeof(NoDict))
+                    {
+                        if (ReadUnaligned<uint>(ref Add(ref @base, matchPos)) == ReadUnaligned<uint>(ref Add(ref @base, ipPos))
+                            && (byU16 || (matchIndex + LZ4_DISTANCE_MAX >= curIndex)))
+                        {
+                            ip = ref Add(ref @base, ipPos);
+                            match = ref Add(ref @base, matchPos);
+                            break;   // match found
+                        }
+
+                        continue;
+                    }
+
                     if (!byU16 && (matchIndex + LZ4_DISTANCE_MAX < curIndex))
                     {
                         continue;   // too far
                     }
 
-                    match = ref Add(ref @base, (nint)matchIndex - (nint)baseIndex);
-                    if (ReadUnaligned<uint>(ref match) == ReadUnaligned<uint>(ref ip))
+                    if (ReadUnaligned<uint>(ref Add(ref @base, matchPos)) == ReadUnaligned<uint>(ref Add(ref @base, ipPos)))
                     {
+                        ip = ref Add(ref @base, ipPos);
+                        match = ref Add(ref @base, matchPos);
                         break;   // match found
                     }
                 } while (true);
