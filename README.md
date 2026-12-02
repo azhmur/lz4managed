@@ -275,14 +275,14 @@ work, not the exact same bytes.
 
 ### Releases
 
-Pushing a version tag publishes the package: `.github/workflows/publish.yml` builds, tests and packs `LZ4.Managed` with
-the tag's version, pushes it (with its symbols package) to nuget.org, and creates a GitHub release with both packages.
-A tag with a pre-release suffix (`v1.0.0-preview.1`) publishes a pre-release.
+Package versions are `<lz4 version>.<N>`: the version of the `lz4` submodule the port follows (from `lz4/lib/lz4.h`,
+currently 1.11.2), then the release number for it, 1.11.2.1, 1.11.2.2... N starts again at 1 when the submodule moves to
+a new lz4 version. Local builds are `<lz4 version>-dev` (1.11.2-dev, below every release).
 
-```
-git tag v1.0.0
-git push origin v1.0.0
-```
+A release is a manual run of the **Publish to NuGet** workflow (`.github/workflows/publish.yml`, Actions > Run workflow,
+on `master`). It reads the lz4 version, takes the next N after the highest tag `v<lz4 version>.N`, builds, tests and packs
+`LZ4.Managed` with that version, pushes it (with its symbols package) to nuget.org, then creates the tag and a GitHub
+release with both packages. A failed run can simply be run again.
 
 The workflow signs in to nuget.org with trusted publishing (GitHub OIDC, no stored API key). One-time setup: a trusted
 publishing policy on nuget.org for this repository and `publish.yml`, and the repository secret `NUGET_USER` set to the

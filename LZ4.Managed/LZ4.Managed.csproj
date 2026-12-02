@@ -11,10 +11,21 @@
     <NoWarn>$(NoWarn);CS1591;CS1573;CS0419</NoWarn>
   </PropertyGroup>
 
-  <!-- NuGet package : the version comes from the release tag (publish workflow : -p:Version=1.2.3) -->
+  <!--
+    Version : <lz4 version>.<N>, the lz4 version that of the lz4 submodule (lz4/lib/lz4.h), N the release number for it.
+    The publish workflow sets -p:Version=1.11.2.N ; local builds are <lz4 version>.0-dev.
+  -->
+  <PropertyGroup>
+    <_LZ4Header>$(MSBuildThisFileDirectory)..\lz4\lib\lz4.h</_LZ4Header>
+    <_LZ4HeaderText Condition="Exists('$(_LZ4Header)')">$([System.IO.File]::ReadAllText('$(_LZ4Header)'))</_LZ4HeaderText>
+    <LZ4Version Condition="'$(_LZ4HeaderText)' != ''">$([System.Text.RegularExpressions.Regex]::Match($(_LZ4HeaderText), 'LZ4_VERSION_MAJOR\s+(\d+)').Groups[1].Value).$([System.Text.RegularExpressions.Regex]::Match($(_LZ4HeaderText), 'LZ4_VERSION_MINOR\s+(\d+)').Groups[1].Value).$([System.Text.RegularExpressions.Regex]::Match($(_LZ4HeaderText), 'LZ4_VERSION_RELEASE\s+(\d+)').Groups[1].Value)</LZ4Version>
+    <LZ4Version Condition="'$(LZ4Version)' == ''">0.0.0</LZ4Version>
+    <Version Condition="'$(Version)' == '' or '$(Version)' == '1.0.0'">$(LZ4Version).0-dev</Version>
+  </PropertyGroup>
+
+  <!-- NuGet package -->
   <PropertyGroup>
     <PackageId>LZ4.Managed</PackageId>
-    <Version>0.1.0-dev</Version>
     <Authors>Anatoly Zhmur</Authors>
     <Description>A fully managed C# port of LZ4 1.11: block and frame formats, fast and high compression (levels 1 to 12), dictionaries, streams and IBufferWriter APIs. No native code; compressed output is byte-identical to native lz4.</Description>
     <PackageTags>lz4;lz4hc;compression;decompression;lz4-frame;managed</PackageTags>

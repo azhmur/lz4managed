@@ -1,7 +1,11 @@
 name: Publish to NuGet
 
-# Pushing a version tag (v1.2.3, or v1.2.3-preview.1 for a pre-release) builds, tests and packs LZ4.Managed with that
-# version, publishes it to nuget.org, and attaches the packages to a GitHub release.
+# Manual run (Actions > Publish to NuGet > Run workflow, on master). Versions are <lz4 version>.<N> :
+#   - the lz4 version is that of the lz4 submodule (LZ4_VERSION_MAJOR / MINOR / RELEASE of lz4/lib/lz4.h), e.g. 1.11.2 ;
+#   - N follows the highest existing tag v1.11.2.N (1 for the first release of an lz4 version).
+# The run builds, tests and packs LZ4.Managed with that version, publishes it to nuget.org, then creates the tag
+# v1.11.2.N and a GitHub release with the packages. A failed run can be run again : the version is recomputed from
+# the tags, and a package already on nuget.org is skipped.
 #
 # nuget.org authentication : trusted publishing (GitHub OIDC, no long-lived API key). Set up once :
 #   1. nuget.org > your account > Trusted Publishing : add a policy for repository owner "azhmur",
@@ -10,36 +14,49 @@ name: Publish to NuGet
 #      your nuget.org user name (the profile name, not the e-mail address).
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
-  contents: write   # GitHub release
+  contents: write   # tag and GitHub release
   id-token: write   # OIDC token for NuGet trusted publishing
+
+concurrency:
+  group: publish    # two runs at once would compute the same version
+  cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: windows-2025
+    if: github.ref == 'refs/heads/master'
     steps:
       - uses: actions/checkout@v6
         with:
-          submodules: recursive   # the tests use the lz4 sources as data
+          submodules: recursive   # lz4.h gives the version ; the tests use the lz4 sources as data
+          fetch-depth: 0          # all tags, for the release number
           persist-credentials: false
 
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '11.0.x'
 
-      - name: Version from the tag
+      - name: Version
         id: version
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME.Substring(1)
-          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
-            throw "Tag '$env:GITHUB_REF_NAME' is not v<major>.<minor>.<patch>[-<pre-release>]"
+          $header = Get-Content lz4/lib/lz4.h -Raw
+          $parts = 'MAJOR', 'MINOR', 'RELEASE' | ForEach-Object {
+            if ($header -notmatch "#define\s+LZ4_VERSION_$_\s+(\d+)") { throw "LZ4_VERSION_$_ not found in lz4/lib/lz4.h" }
+            $Matches[1]
           }
+          $lz4 = $parts -join '.'
+          $last = git tag --list "v$lz4.*" |
+            Where-Object { $_ -match "^v$([regex]::Escape($lz4))\.(\d+)$" } |
+            ForEach-Object { [int]($_ -replace '^.*\.', '') } |
+            Measure-Object -Maximum
+          $n = if ($last.Count -gt 0) { $last.Maximum + 1 } else { 1 }
+          $version = "$lz4.$n"
+          Write-Host "lz4 $lz4 : release $n, version $version"
           "version=$version" >> $env:GITHUB_OUTPUT
-          "prerelease=$($version.Contains('-').ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
       - run: dotnet build LZ4.Managed.slnx --configuration Release --maxcpucount -p:Version=${{ steps.version.outputs.version }}
       - run: dotnet test LZ4.Managed.slnx --configuration Release --no-build
@@ -54,12 +71,12 @@ jobs:
       # pushes the .snupkg symbols package next to the .nupkg as well
       - run: dotnet nuget push "artifacts/*.nupkg" --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
 
-      - name: GitHub release
+      - name: Tag and GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           $packages = (Get-ChildItem artifacts -Include *.nupkg, *.snupkg -Recurse).FullName
-          $flags = @('--generate-notes', '--title', "LZ4.Managed ${{ steps.version.outputs.version }}")
-          if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { $flags += '--prerelease' }
-          gh release create $env:GITHUB_REF_NAME @packages @flags
+          # creates the tag v<version> on the commit that was built
+          gh release create "v$env:VERSION" @packages --target $env:GITHUB_SHA --title "LZ4.Managed $env:VERSION" --generate-notes
