@@ -340,16 +340,23 @@ i7-12700K, .NET 11. The native baseline is [NativeCompressions.LZ4](https://www.
 
 | Operation | Managed time vs native (lower is better) | Typical throughput (MB/s) |
 |---|---|---|
-| compress fast, acceleration 1 | −3% to +1% | 670–1,220 (23,400 on random data) |
-| compress fast, acceleration 8 | −2% to −1% | 810–1,880 (23,200 on random data) |
-| compress HC 2 | +7% to +14% (+1% on random data) | 240–390 |
-| compress HC 9 | −6% to +12% | 41–156 |
-| compress HC 12 | −4% to +7% | 20–71 |
-| decompress | −3% to +3% | 4,350–6,710 (29,700 on random data) |
-| stream compress, level 0 | −7% to −5% (+5% on random data) | 600–1,040 (4,160 on random data) |
-| stream compress, level 9 | −17% to +6% | 40–69 |
-| stream decompress, linked blocks | `LZ4FrameDecompressor` −4% to +1% ; stream +1% to +6% (both +34% on random data) | 4,160–5,990 (21,100–21,300 on random data) |
-| stream decompress, independent blocks | `LZ4FrameDecompressor` −1% to +3% ; stream +12% to +17% (both −4% to −1% on random data) | 3,790–6,480 (49,700–51,500 on random data) |
+| compress fast, acceleration 1 | −4% to +1% (+4% on random data) | 680–1,210 (23,200 on random data) |
+| compress fast, acceleration 8 | −3% to −1% (+1% on random data) | 810–1,880 (24,000 on random data) |
+| compress HC 2 | +9% to +15% (−1% on random data) | 240–385 |
+| compress HC 9 | −5% to +7% | 43–159 |
+| compress HC 12 | −3% to +4% | 20–71 |
+| decompress | +1% to +6% | 4,300–6,710 (26,800 on random data) |
+| stream compress, level 0 | −8% to −7% (+4% on random data) | 600–1,040 (4,210 on random data) |
+| stream compress, level 9 | −15% to 0% | 42–157 |
+| stream decompress, linked blocks | `LZ4FrameDecompressor` −3% to +1% ; stream +2% to +6% (both +30% to +42% on random data) | 4,080–5,980 (19,950–21,500 on random data) |
+| stream decompress, independent blocks | `LZ4FrameDecompressor` 0% to +6% ; stream +13% to +18% (both −7% to −1% on random data) | 3,750–6,460 (49,700–51,500 on random data) |
+
+HC levels 3 to 12 skip clearing their 256 KB of tables between single-shot calls (see below), where native
+clears them on each call : this is why they beat native on small blocks (HC 9 on 4 KB blocks : −4%).
+
+[ManagedCompressions.Lz4](https://www.nuget.org/packages/ManagedCompressions.Lz4), another fully managed port (of lz4
+1.10.0), is benchmarked where its blocks match native lz4 1.11.1 : at HC level 9 it is −9% to +8% vs native (lz4managed
+−5% to +7%), and it decompresses within −2% to +11% (lz4managed +1% to +6%).
 
 Stream rows compare with the package's `LZ4Encoder` / `LZ4Decoder` (reused). The package's own `LZ4Stream`, created
 per frame as the managed streams are, is within 0% to 6% of `LZ4Encoder` for compression and 3% to 8% slower than
@@ -361,4 +368,6 @@ unpinned, a run that lands on an efficiency core is about 1.5 times slower, and 
 
 The native HC baseline reuses a state allocated once (`LZ4_compress_HC_extStateHC`, which initializes it per call).
 Plain `LZ4_compress_HC()` allocates its state on every call (`LZ4HC_HEAPMODE=1` by default), which makes it up to
-40% slower on 4 KB blocks. The managed code keeps its tables in reused per-thread buffers.
+40% slower on 4 KB blocks. The managed code keeps its tables in reused per-thread buffers, and at levels 3 to 12 does
+not clear them between calls: each call numbers its positions past every index the tables hold, so the search rejects
+leftover entries as it would zeroed ones, and the output stays byte-identical.
