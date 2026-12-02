@@ -12,13 +12,18 @@ name: Publish to NuGet
 #      repository "lz4managed", workflow file "publish.yml".
 #   2. GitHub > repository Settings > Secrets and variables > Actions : add the secret NUGET_USER,
 #      your nuget.org user name (the profile name, not the e-mail address).
+#
+# Each package gets a GitHub build provenance attestation (Sigstore, keyless) : signed proof that it was built by this
+# workflow from this repository's commit. Verify a downloaded package with :
+#   gh attestation verify LZ4.Managed.<version>.nupkg --repo azhmur/lz4managed
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # tag and GitHub release
-  id-token: write   # OIDC token for NuGet trusted publishing
+  contents: write       # tag and GitHub release
+  id-token: write       # OIDC token for NuGet trusted publishing and for the attestation
+  attestations: write   # build provenance attestation
 
 concurrency:
   group: publish    # two runs at once would compute the same version
@@ -61,6 +66,14 @@ jobs:
       - run: dotnet build LZ4.Managed.slnx --configuration Release --maxcpucount -p:Version=${{ steps.version.outputs.version }}
       - run: dotnet test LZ4.Managed.slnx --configuration Release --no-build
       - run: dotnet pack LZ4.Managed/LZ4.Managed.csproj --configuration Release --no-build --output artifacts -p:Version=${{ steps.version.outputs.version }}
+
+      # before publishing : a package is only published with its attestation
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/*.nupkg
+            artifacts/*.snupkg
 
       - name: NuGet login (trusted publishing)
         id: nuget-login

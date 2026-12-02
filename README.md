@@ -288,6 +288,15 @@ The workflow signs in to nuget.org with trusted publishing (GitHub OIDC, no stor
 publishing policy on nuget.org for this repository and `publish.yml`, and the repository secret `NUGET_USER` set to the
 nuget.org user name. The build workflow packs the package on every push, so packaging problems show before a release.
 
+Every published package has a GitHub build provenance attestation (Sigstore, keyless): signed proof that it was built
+by `publish.yml` from this repository. To check a package downloaded from nuget.org:
+
+```
+gh attestation verify LZ4.Managed.1.11.2.2.nupkg --repo azhmur/lz4managed
+```
+
+Packages published before the attestation step was added (1.11.2.1) have none.
+
 ### Validation tests
 
 Each test compares managed and native results:
