@@ -2,10 +2,13 @@
 
 Managed implementation vs native lz4 from the [NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4)
 NuGet package. BenchmarkDotNet, short run : in-process, pinned to one performance core, 1 warmup + 3 iterations of ~100 ms
-per case (`--inProcess --affinity 16 --warmupCount 1 --iterationCount 3 --iterationTime 100`), 208 cases in 10 minutes.
-Indicative figures : differences within a few percent are within noise (see Error / StdDev). One outlier in this run :
-native `Decompress` of random-4MB (278 μs, Error 323 μs ; 138 μs in the previous run) makes both managed rows read about −45%.
+per case (`--inProcess --affinity 16 --warmupCount 1 --iterationCount 3 --iterationTime 100`).
+Indicative figures : differences within a few percent are within noise (see Error / StdDev).
 
+- **Block tables** (CompressFast, CompressHC, Decompress) : native vs lz4managed only, 84 cases in 4.5 minutes, after the
+  HC search improvements. **Stream tables** : the previous full run (208 cases in 10 minutes, same configuration).
+- Native decompression of random-4MB (stored blocks, pure copying) varies from run to run : 138 μs, 278 μs, then 241 μs
+  in the last three runs, while lz4managed stays at about 150 μs. Its −39% here is not a real difference.
 - Pinning matters on this CPU (8 performance + 4 efficiency cores) : unpinned, a run moved to an efficiency core is ~1.5x slower.
 - Native baseline : NativeCompressions.LZ4 1.3.2 (lz4 v1.11.1, `win-x64` library as shipped in the package).
   Block operations use `LZ4.Block.Compress` / `LZ4.Block.Decompress`, or the package's raw C bindings
@@ -15,14 +18,15 @@ native `Decompress` of random-4MB (278 μs, Error 323 μs ; 138 μs in the previ
 - Native HC reuses a state allocated once (`LZ4_compress_HC_extStateHC`, which initializes it per call), the same work as the managed code. Level 12 processes the first 2 MB of each data set.
 - Decompression decodes blocks compressed by the fast compressor (acceleration 1).
 - **ManagedCompressions** : the fully managed [ManagedCompressions.Lz4](https://www.nuget.org/packages/ManagedCompressions.Lz4) 0.4.1
-  (a port of lz4 1.10.0), only where it does the same work as native lz4 1.11.1 : HC level 9 (blocks byte-identical on
-  every data set) and decompression (every data set decoded correctly). Its fast compressor (accelerations 1 and 8) and
-  its HC levels 2 and 12 write different blocks (up to 3.7% larger at the fast levels), so they are not benchmarked.
+  (a port of lz4 1.10.0) is benchmarked only where it does the same work as native lz4 1.11.1 : HC level 9 (blocks
+  byte-identical on every data set) and decompression (every data set decoded correctly). These tables leave it out ;
+  in the previous full run it was −9% to +8% vs native at HC level 9 (lz4managed −5% to +7%) and −2% to +11% for
+  decompression (lz4managed +1% to +6%). Run it with `--filter *.CompressHC* *.Decompress*`.
 
 ```
 BenchmarkDotNet v0.16.0-preview.1, Windows 11 (10.0.26300.9974)
 12th Gen Intel Core i7-12700K 3.60GHz, 1 CPU, 20 logical and 12 physical cores
-Memory: 127.75 GB Total, 113.48 GB Available
+Memory: 127.75 GB Total, 114.7 GB Available
 .NET SDK 11.0.100
   [Host] : .NET 11.0.0 (11.0.0, 11.0.26.53018), X64 RyuJIT x86-64-v3
 ```
@@ -31,153 +35,139 @@ Memory: 127.75 GB Total, 113.48 GB Available
 
 | Method  | Acceleration | DataSet              | Mean        | Error       | StdDev    | Ratio    | RatioSD | MB/s    | Allocated | Alloc Ratio |
 |-------- |------------- |--------------------- |------------:|------------:|----------:|---------:|--------:|--------:|----------:|------------:|
-| Native  | 1            | compressible-8MB     |  7,015.5 μs |   301.48 μs |  16.53 μs | baseline |         |  1195.7 |         - |          NA |
-| Managed | 1            | compressible-8MB     |  6,929.3 μs |   942.43 μs |  51.66 μs |      -1% |    0.7% |  1210.6 |         - |          NA |
+| Native  | 1            | compressible-8MB     |  7,020.4 μs |   387.19 μs |  21.22 μs | baseline |         |  1194.9 |         - |          NA |
+| Managed | 1            | compressible-8MB     |  7,253.9 μs | 1,901.91 μs | 104.25 μs |      +3% |    1.3% |  1156.4 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 1            | corelib              | 21,599.8 μs | 1,623.08 μs |  88.97 μs | baseline |         |   844.1 |         - |          NA |
-| Managed | 1            | corelib              | 20,824.9 μs | 2,049.35 μs | 112.33 μs |      -4% |    0.6% |   875.5 |         - |          NA |
+| Native  | 1            | corelib              | 21,706.7 μs | 3,136.46 μs | 171.92 μs | baseline |         |   840.0 |         - |          NA |
+| Managed | 1            | corelib              | 21,041.6 μs | 2,795.04 μs | 153.21 μs |      -3% |    0.9% |   866.5 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 1            | corelib-64KB-blocks  | 24,210.9 μs |   322.16 μs |  17.66 μs | baseline |         |   753.1 |         - |          NA |
-| Managed | 1            | corelib-64KB-blocks  | 24,436.4 μs |   412.31 μs |  22.60 μs |      +1% |    0.1% |   746.1 |         - |          NA |
+| Native  | 1            | corelib-64KB-blocks  | 24,231.0 μs |   119.80 μs |   6.57 μs | baseline |         |   752.5 |         - |          NA |
+| Managed | 1            | corelib-64KB-blocks  | 24,402.3 μs |   403.93 μs |  22.14 μs |      +1% |    0.1% |   747.2 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 1            | lz4-sources          |  1,320.9 μs |    18.30 μs |   1.00 μs | baseline |         |   675.3 |         - |          NA |
-| Managed | 1            | lz4-sources          |  1,299.4 μs |    93.89 μs |   5.15 μs |      -2% |    0.3% |   686.4 |         - |          NA |
+| Native  | 1            | lz4-sources          |  1,322.0 μs |    23.81 μs |   1.31 μs | baseline |         |   674.7 |         - |          NA |
+| Managed | 1            | lz4-sources          |  1,289.2 μs |    46.86 μs |   2.57 μs |      -2% |    0.2% |   691.9 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 1            | lz4-sources-4KB-blocks |  1,308.6 μs |    60.69 μs |   3.33 μs | baseline |         |   681.6 |         - |          NA |
-| Managed | 1            | lz4-sources-4KB-blocks |  1,320.4 μs |    19.43 μs |   1.06 μs |      +1% |    0.2% |   675.5 |         - |          NA |
+| Native  | 1            | lz4-sources-4KB-blocks |  1,324.6 μs |   123.77 μs |   6.78 μs | baseline |         |   673.4 |         - |          NA |
+| Managed | 1            | lz4-sources-4KB-blocks |  1,345.6 μs |   477.89 μs |  26.19 μs |      +2% |    1.7% |   662.8 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 1            | random-4MB           |    174.6 μs |   142.00 μs |   7.78 μs | baseline |         | 24028.0 |         - |          NA |
-| Managed | 1            | random-4MB           |    181.2 μs |    23.45 μs |   1.29 μs |      +4% |    3.8% | 23153.4 |         - |          NA |
+| Native  | 1            | random-4MB           |    173.4 μs |    29.93 μs |   1.64 μs | baseline |         | 24192.6 |         - |          NA |
+| Managed | 1            | random-4MB           |    193.9 μs |    87.26 μs |   4.78 μs |     +12% |    2.3% | 21636.7 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 1            | text-8MB             | 12,719.5 μs | 1,709.98 μs |  93.73 μs | baseline |         |   659.5 |         - |          NA |
-| Managed | 1            | text-8MB             | 12,398.9 μs |   746.54 μs |  40.92 μs |      -3% |    0.7% |   676.6 |         - |          NA |
+| Native  | 1            | text-8MB             | 12,661.3 μs |   471.15 μs |  25.83 μs | baseline |         |   662.5 |         - |          NA |
+| Managed | 1            | text-8MB             | 12,227.8 μs |   326.80 μs |  17.91 μs |      -3% |    0.2% |   686.0 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 8            | compressible-8MB     |  4,566.0 μs |   521.03 μs |  28.56 μs | baseline |         |  1837.2 |         - |          NA |
-| Managed | 8            | compressible-8MB     |  4,471.8 μs |    72.18 μs |   3.96 μs |      -2% |    0.5% |  1875.9 |         - |          NA |
+| Native  | 8            | compressible-8MB     |  4,533.5 μs |    68.35 μs |   3.75 μs | baseline |         |  1850.4 |         - |          NA |
+| Managed | 8            | compressible-8MB     |  4,463.3 μs |   245.00 μs |  13.43 μs |      -2% |    0.3% |  1879.5 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 8            | corelib              | 14,330.6 μs | 1,596.01 μs |  87.48 μs | baseline |         |  1272.3 |         - |          NA |
-| Managed | 8            | corelib              | 13,962.9 μs | 1,003.02 μs |  54.98 μs |      -3% |    0.6% |  1305.8 |         - |          NA |
+| Native  | 8            | corelib              | 14,341.7 μs |   830.97 μs |  45.55 μs | baseline |         |  1271.3 |         - |          NA |
+| Managed | 8            | corelib              | 13,997.1 μs |   605.87 μs |  33.21 μs |      -2% |    0.3% |  1302.6 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 8            | corelib-64KB-blocks  | 16,441.0 μs |    79.93 μs |   4.38 μs | baseline |         |  1109.0 |         - |          NA |
-| Managed | 8            | corelib-64KB-blocks  | 16,025.5 μs |   189.06 μs |  10.36 μs |      -3% |    0.1% |  1137.8 |         - |          NA |
+| Native  | 8            | corelib-64KB-blocks  | 16,430.3 μs |   558.78 μs |  30.63 μs | baseline |         |  1109.7 |         - |          NA |
+| Managed | 8            | corelib-64KB-blocks  | 16,691.9 μs | 3,789.19 μs | 207.70 μs |      +2% |    1.1% |  1092.3 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 8            | lz4-sources          |  1,114.0 μs |    62.46 μs |   3.42 μs | baseline |         |   800.7 |         - |          NA |
-| Managed | 8            | lz4-sources          |  1,099.0 μs |    96.89 μs |   5.31 μs |      -1% |    0.5% |   811.6 |         - |          NA |
+| Native  | 8            | lz4-sources          |  1,130.7 μs |   117.98 μs |   6.47 μs | baseline |         |   788.9 |         - |          NA |
+| Managed | 8            | lz4-sources          |  1,103.3 μs |   198.78 μs |  10.90 μs |      -2% |    1.0% |   808.4 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 8            | lz4-sources-4KB-blocks |    850.8 μs |    25.80 μs |   1.41 μs | baseline |         |  1048.3 |         - |          NA |
-| Managed | 8            | lz4-sources-4KB-blocks |    830.7 μs |    30.75 μs |   1.69 μs |      -2% |    0.2% |  1073.7 |         - |          NA |
+| Native  | 8            | lz4-sources-4KB-blocks |    852.7 μs |    30.66 μs |   1.68 μs | baseline |         |  1046.0 |         - |          NA |
+| Managed | 8            | lz4-sources-4KB-blocks |    832.5 μs |    77.35 μs |   4.24 μs |      -2% |    0.5% |  1071.5 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 8            | random-4MB           |    172.6 μs |    69.53 μs |   3.81 μs | baseline |         | 24299.1 |         - |          NA |
-| Managed | 8            | random-4MB           |    175.0 μs |    45.66 μs |   2.50 μs |      +1% |    2.3% | 23968.9 |         - |          NA |
+| Native  | 8            | random-4MB           |    173.2 μs |    46.37 μs |   2.54 μs | baseline |         | 24220.8 |         - |          NA |
+| Managed | 8            | random-4MB           |    173.7 μs |    16.12 μs |   0.88 μs |      +0% |    1.3% | 24149.6 |         - |          NA |
 |         |              |                      |             |             |           |          |         |         |           |             |
-| Native  | 8            | text-8MB             |  8,324.7 μs | 1,462.20 μs |  80.15 μs | baseline |         |  1007.7 |         - |          NA |
-| Managed | 8            | text-8MB             |  8,163.7 μs |   510.10 μs |  27.96 μs |      -2% |    0.9% |  1027.6 |         - |          NA |
+| Native  | 8            | text-8MB             |  8,278.4 μs |   734.89 μs |  40.28 μs | baseline |         |  1013.3 |         - |          NA |
+| Managed | 8            | text-8MB             |  7,966.6 μs |   331.51 μs |  18.17 μs |      -4% |    0.5% |  1053.0 |         - |          NA |
 
 ## CompressHC
 
-| Method              | Level | DataSet              | Mean         | Error        | StdDev      | Ratio    | RatioSD | MB/s    | Allocated | Alloc Ratio |
-|-------------------- |------ |--------------------- |-------------:|-------------:|------------:|---------:|--------:|--------:|----------:|------------:|
-| Native              | 2     | compressible-8MB     |  20,422.7 μs |    718.56 μs |    39.39 μs | baseline |         |   410.7 |         - |          NA |
-| Managed             | 2     | compressible-8MB     |  22,240.4 μs |    294.99 μs |    16.17 μs |      +9% |    0.2% |   377.2 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 2     | corelib              |  52,859.4 μs |  4,565.34 μs |   250.24 μs | baseline |         |   344.9 |         - |          NA |
-| Managed             | 2     | corelib              |  58,426.5 μs |  1,143.50 μs |    62.68 μs |     +11% |    0.4% |   312.1 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 2     | corelib-64KB-blocks  |  68,454.8 μs |  1,014.79 μs |    55.62 μs | baseline |         |   266.4 |         - |          NA |
-| Managed             | 2     | corelib-64KB-blocks  |  75,966.7 μs |  1,536.17 μs |    84.20 μs |     +11% |    0.1% |   240.0 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 2     | lz4-sources          |   2,093.5 μs |     49.02 μs |     2.69 μs | baseline |         |   426.1 |         - |          NA |
-| Managed             | 2     | lz4-sources          |   2,314.6 μs |     27.41 μs |     1.50 μs |     +11% |    0.1% |   385.4 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 2     | lz4-sources-4KB-blocks |   2,708.3 μs |     13.54 μs |     0.74 μs | baseline |         |   329.3 |         - |          NA |
-| Managed             | 2     | lz4-sources-4KB-blocks |   2,950.4 μs |    376.83 μs |    20.66 μs |      +9% |    0.6% |   302.3 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 2     | random-4MB           |     158.7 μs |     25.70 μs |     1.41 μs | baseline |         | 26435.9 |         - |          NA |
-| Managed             | 2     | random-4MB           |     157.2 μs |     29.07 μs |     1.59 μs |      -1% |    1.2% | 26684.6 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 2     | text-8MB             |  23,793.0 μs |    592.63 μs |    32.48 μs | baseline |         |   352.6 |         - |          NA |
-| Managed             | 2     | text-8MB             |  27,314.9 μs |     88.36 μs |     4.84 μs |     +15% |    0.1% |   307.1 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 9     | compressible-8MB     |  51,720.8 μs |  1,164.63 μs |    63.84 μs | baseline |         |   162.2 |         - |          NA |
-| Managed             | 9     | compressible-8MB     |  52,793.0 μs |  5,803.25 μs |   318.10 μs |      +2% |    0.5% |   158.9 |         - |          NA |
-| ManagedCompressions | 9     | compressible-8MB     |  54,227.6 μs |    935.41 μs |    51.27 μs |      +5% |    0.1% |   154.7 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 9     | corelib              | 336,547.0 μs | 42,352.76 μs | 2,321.50 μs | baseline |         |    54.2 |         - |          NA |
-| Managed             | 9     | corelib              | 351,409.0 μs |  2,974.29 μs |   163.03 μs |      +4% |    0.6% |    51.9 |         - |          NA |
-| ManagedCompressions | 9     | corelib              | 352,364.4 μs |  9,847.13 μs |   539.75 μs |      +5% |    0.6% |    51.7 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 9     | corelib-64KB-blocks  | 253,940.4 μs |  4,436.85 μs |   243.20 μs | baseline |         |    71.8 |         - |          NA |
-| Managed             | 9     | corelib-64KB-blocks  | 266,447.7 μs |  5,558.22 μs |   304.67 μs |      +5% |    0.1% |    68.4 |         - |          NA |
-| ManagedCompressions | 9     | corelib-64KB-blocks  | 265,859.2 μs |  7,703.01 μs |   422.23 μs |      +5% |    0.2% |    68.6 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 9     | lz4-sources          |  19,520.3 μs |    643.53 μs |    35.27 μs | baseline |         |    45.7 |         - |          NA |
-| Managed             | 9     | lz4-sources          |  20,911.8 μs |    906.97 μs |    49.71 μs |      +7% |    0.3% |    42.7 |         - |          NA |
-| ManagedCompressions | 9     | lz4-sources          |  21,019.3 μs |    501.26 μs |    27.48 μs |      +8% |    0.2% |    42.4 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 9     | lz4-sources-4KB-blocks |   6,670.4 μs |    146.28 μs |     8.02 μs | baseline |         |   133.7 |         - |          NA |
-| Managed             | 9     | lz4-sources-4KB-blocks |   6,426.0 μs |    169.32 μs |     9.28 μs |      -4% |    0.2% |   138.8 |         - |          NA |
-| ManagedCompressions | 9     | lz4-sources-4KB-blocks |   6,313.2 μs |     98.98 μs |     5.43 μs |      -5% |    0.1% |   141.3 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 9     | random-4MB           |  64,441.6 μs | 10,682.99 μs |   585.57 μs | baseline |         |    65.1 |         - |          NA |
-| Managed             | 9     | random-4MB           |  61,269.6 μs |  2,684.58 μs |   147.15 μs |      -5% |    0.8% |    68.5 |         - |          NA |
-| ManagedCompressions | 9     | random-4MB           |  58,693.3 μs |  4,669.04 μs |   255.93 μs |      -9% |    0.9% |    71.5 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 9     | text-8MB             | 129,843.9 μs |  3,102.42 μs |   170.05 μs | baseline |         |    64.6 |         - |          NA |
-| Managed             | 9     | text-8MB             | 134,509.6 μs |  1,137.25 μs |    62.34 μs |      +4% |    0.1% |    62.4 |         - |          NA |
-| ManagedCompressions | 9     | text-8MB             | 135,420.0 μs |  1,541.29 μs |    84.48 μs |      +4% |    0.1% |    61.9 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 12    | compressible-8MB     |  28,492.0 μs |  1,044.94 μs |    57.28 μs | baseline |         |    73.6 |         - |          NA |
-| Managed             | 12    | compressible-8MB     |  29,358.7 μs |    966.37 μs |    52.97 μs |      +3% |    0.2% |    71.4 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 12    | corelib              |  75,824.9 μs |  1,158.41 μs |    63.50 μs | baseline |         |    27.7 |         - |          NA |
-| Managed             | 12    | corelib              |  76,415.3 μs |    885.22 μs |    48.52 μs |      +1% |    0.1% |    27.4 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 12    | corelib-64KB-blocks  |  53,080.9 μs |  2,664.20 μs |   146.03 μs | baseline |         |    39.5 |         - |          NA |
-| Managed             | 12    | corelib-64KB-blocks  |  53,881.2 μs | 10,470.88 μs |   573.94 μs |      +2% |    1.0% |    38.9 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 12    | lz4-sources          |  45,019.0 μs | 31,628.96 μs | 1,733.69 μs | baseline |         |    19.8 |         - |          NA |
-| Managed             | 12    | lz4-sources          |  45,757.4 μs |  3,671.43 μs |   201.24 μs |      +2% |    3.3% |    19.5 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 12    | lz4-sources-4KB-blocks |  15,021.2 μs |    135.51 μs |     7.43 μs | baseline |         |    59.4 |         - |          NA |
-| Managed             | 12    | lz4-sources-4KB-blocks |  15,184.7 μs |  3,008.12 μs |   164.89 μs |      +1% |    0.9% |    58.7 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 12    | random-4MB           |  35,016.6 μs |    874.46 μs |    47.93 μs | baseline |         |    59.9 |         - |          NA |
-| Managed             | 12    | random-4MB           |  33,958.6 μs |  1,826.70 μs |   100.13 μs |      -3% |    0.3% |    61.8 |         - |          NA |
-|                     |       |                      |              |              |             |          |         |         |           |             |
-| Native              | 12    | text-8MB             |  58,664.3 μs |  1,679.63 μs |    92.07 μs | baseline |         |    35.7 |         - |          NA |
-| Managed             | 12    | text-8MB             |  61,029.4 μs |  2,014.97 μs |   110.45 μs |      +4% |    0.2% |    34.4 |         - |          NA |
+| Method  | Level | DataSet              | Mean         | Error        | StdDev      | Ratio    | RatioSD | MB/s    | Allocated | Alloc Ratio |
+|-------- |------ |--------------------- |-------------:|-------------:|------------:|---------:|--------:|--------:|----------:|------------:|
+| Native  | 2     | compressible-8MB     |  20,419.1 μs |    238.95 μs |    13.10 μs | baseline |         |   410.8 |         - |          NA |
+| Managed | 2     | compressible-8MB     |  22,649.2 μs |    435.72 μs |    23.88 μs |     +11% |    0.1% |   370.4 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 2     | corelib              |  53,812.9 μs | 20,587.53 μs | 1,128.47 μs | baseline |         |   338.8 |         - |          NA |
+| Managed | 2     | corelib              |  58,929.8 μs |    654.14 μs |    35.86 μs |     +10% |    1.8% |   309.4 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 2     | corelib-64KB-blocks  |  68,499.8 μs |  3,344.50 μs |   183.32 μs | baseline |         |   266.2 |         - |          NA |
+| Managed | 2     | corelib-64KB-blocks  |  76,753.0 μs |  5,508.57 μs |   301.94 μs |     +12% |    0.4% |   237.6 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 2     | lz4-sources          |   2,097.5 μs |     50.84 μs |     2.79 μs | baseline |         |   425.3 |         - |          NA |
+| Managed | 2     | lz4-sources          |   2,311.2 μs |     23.07 μs |     1.26 μs |     +10% |    0.1% |   385.9 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 2     | lz4-sources-4KB-blocks |   2,706.9 μs |     45.78 μs |     2.51 μs | baseline |         |   329.5 |         - |          NA |
+| Managed | 2     | lz4-sources-4KB-blocks |   2,935.7 μs |     28.42 μs |     1.56 μs |      +8% |    0.1% |   303.8 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 2     | random-4MB           |     155.5 μs |     19.47 μs |     1.07 μs | baseline |         | 26969.8 |         - |          NA |
+| Managed | 2     | random-4MB           |     178.2 μs |     90.65 μs |     4.97 μs |     +15% |    2.5% | 23532.7 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 2     | text-8MB             |  23,762.9 μs |    317.07 μs |    17.38 μs | baseline |         |   353.0 |         - |          NA |
+| Managed | 2     | text-8MB             |  27,443.1 μs |  1,912.50 μs |   104.83 μs |     +15% |    0.3% |   305.7 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 9     | compressible-8MB     |  51,687.9 μs |    173.82 μs |     9.53 μs | baseline |         |   162.3 |         - |          NA |
+| Managed | 9     | compressible-8MB     |  54,030.2 μs |  1,963.53 μs |   107.63 μs |      +5% |    0.2% |   155.3 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 9     | corelib              | 336,300.6 μs | 28,348.83 μs | 1,553.90 μs | baseline |         |    54.2 |         - |          NA |
+| Managed | 9     | corelib              | 356,726.1 μs |  5,335.66 μs |   292.47 μs |      +6% |    0.4% |    51.1 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 9     | corelib-64KB-blocks  | 254,090.4 μs |  2,198.30 μs |   120.50 μs | baseline |         |    71.8 |         - |          NA |
+| Managed | 9     | corelib-64KB-blocks  | 268,542.7 μs | 15,967.19 μs |   875.22 μs |      +6% |    0.3% |    67.9 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 9     | lz4-sources          |  19,495.0 μs |     32.90 μs |     1.80 μs | baseline |         |    45.8 |         - |          NA |
+| Managed | 9     | lz4-sources          |  21,661.3 μs |  5,311.52 μs |   291.14 μs |     +11% |    1.2% |    41.2 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 9     | lz4-sources-4KB-blocks |   6,654.0 μs |     63.12 μs |     3.46 μs | baseline |         |   134.0 |         - |          NA |
+| Managed | 9     | lz4-sources-4KB-blocks |   6,504.7 μs |    157.07 μs |     8.61 μs |      -2% |    0.1% |   137.1 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 9     | random-4MB           |  64,046.7 μs |  1,522.23 μs |    83.44 μs | baseline |         |    65.5 |         - |          NA |
+| Managed | 9     | random-4MB           |  62,570.6 μs | 14,682.65 μs |   804.81 μs |      -2% |    1.1% |    67.0 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 9     | text-8MB             | 129,682.6 μs |    631.15 μs |    34.60 μs | baseline |         |    64.7 |         - |          NA |
+| Managed | 9     | text-8MB             | 135,294.8 μs | 13,584.09 μs |   744.59 μs |      +4% |    0.5% |    62.0 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 12    | compressible-8MB     |  28,428.1 μs |    208.93 μs |    11.45 μs | baseline |         |    73.8 |         - |          NA |
+| Managed | 12    | compressible-8MB     |  29,563.0 μs |  1,784.73 μs |    97.83 μs |      +4% |    0.3% |    70.9 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 12    | corelib              |  76,011.6 μs |  3,994.34 μs |   218.94 μs | baseline |         |    27.6 |         - |          NA |
+| Managed | 12    | corelib              |  76,589.9 μs |    965.37 μs |    52.92 μs |      +1% |    0.3% |    27.4 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 12    | corelib-64KB-blocks  |  53,073.3 μs |    743.74 μs |    40.77 μs | baseline |         |    39.5 |         - |          NA |
+| Managed | 12    | corelib-64KB-blocks  |  54,655.3 μs | 12,645.22 μs |   693.13 μs |      +3% |    1.1% |    38.4 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 12    | lz4-sources          |  43,040.3 μs |    862.16 μs |    47.26 μs | baseline |         |    20.7 |         - |          NA |
+| Managed | 12    | lz4-sources          |  44,440.5 μs |    496.65 μs |    27.22 μs |      +3% |    0.1% |    20.1 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 12    | lz4-sources-4KB-blocks |  15,481.5 μs |  3,132.60 μs |   171.71 μs | baseline |         |    57.6 |         - |          NA |
+| Managed | 12    | lz4-sources-4KB-blocks |  15,133.0 μs |    157.34 μs |     8.62 μs |      -2% |    1.0% |    58.9 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 12    | random-4MB           |  35,036.0 μs |    963.75 μs |    52.83 μs | baseline |         |    59.9 |         - |          NA |
+| Managed | 12    | random-4MB           |  33,828.7 μs |  1,288.00 μs |    70.60 μs |      -3% |    0.2% |    62.0 |         - |          NA |
+|         |       |                      |              |              |             |          |         |         |           |             |
+| Native  | 12    | text-8MB             |  59,227.8 μs |  4,451.82 μs |   244.02 μs | baseline |         |    35.4 |         - |          NA |
+| Managed | 12    | text-8MB             |  61,685.2 μs |  1,862.20 μs |   102.07 μs |      +4% |    0.4% |    34.0 |         - |          NA |
 
 ## Decompress
 
-| Method              | DataSet              | Mean       | Error       | StdDev    | Ratio    | RatioSD | MB/s    | Allocated | Alloc Ratio |
-|-------------------- |--------------------- |-----------:|------------:|----------:|---------:|--------:|--------:|----------:|------------:|
-| Native              | compressible-8MB     | 1,239.9 μs |    87.28 μs |   4.78 μs | baseline |         |  6765.7 |         - |          NA |
-| Managed             | compressible-8MB     | 1,251.0 μs |    42.02 μs |   2.30 μs |      +1% |    0.4% |  6705.4 |         - |          NA |
-| ManagedCompressions | compressible-8MB     | 1,378.5 μs |   346.41 μs |  18.99 μs |     +11% |    1.2% |  6085.5 |         - |          NA |
-|                     |                      |            |             |           |          |         |         |           |             |
-| Native              | corelib              | 3,585.0 μs |   409.85 μs |  22.47 μs | baseline |         |  5085.9 |         - |          NA |
-| Managed             | corelib              | 3,814.9 μs | 3,444.01 μs | 188.78 μs |      +6% |    4.3% |  4779.5 |         - |          NA |
-| ManagedCompressions | corelib              | 3,698.7 μs |   244.75 μs |  13.42 μs |      +3% |    0.6% |  4929.6 |         - |          NA |
-|                     |                      |            |             |           |          |         |         |           |             |
-| Native              | corelib-64KB-blocks  | 4,118.9 μs | 1,101.38 μs |  60.37 μs | baseline |         |  4426.7 |         - |          NA |
-| Managed             | corelib-64KB-blocks  | 4,236.5 μs |    66.72 μs |   3.66 μs |      +3% |    1.3% |  4303.8 |         - |          NA |
-| ManagedCompressions | corelib-64KB-blocks  | 4,211.4 μs |    73.46 μs |   4.03 μs |      +2% |    1.3% |  4329.4 |         - |          NA |
-|                     |                      |            |             |           |          |         |         |           |             |
-| Native              | lz4-sources          |   171.9 μs |     1.85 μs |   0.10 μs | baseline |         |  5188.9 |         - |          NA |
-| Managed             | lz4-sources          |   176.3 μs |     2.25 μs |   0.12 μs |      +3% |    0.1% |  5059.3 |         - |          NA |
-| ManagedCompressions | lz4-sources          |   168.5 μs |     1.29 μs |   0.07 μs |      -2% |    0.1% |  5292.4 |         - |          NA |
-|                     |                      |            |             |           |          |         |         |           |             |
-| Native              | lz4-sources-4KB-blocks |   202.4 μs |     2.39 μs |   0.13 μs | baseline |         |  4407.4 |         - |          NA |
-| Managed             | lz4-sources-4KB-blocks |   205.8 μs |    15.22 μs |   0.83 μs |      +2% |    0.4% |  4333.5 |         - |          NA |
-| ManagedCompressions | lz4-sources-4KB-blocks |   204.0 μs |    14.08 μs |   0.77 μs |      +1% |    0.3% |  4373.1 |         - |          NA |
-|                     |                      |            |             |           |          |         |         |           |             |
-| Native              | random-4MB           |   278.4 μs |   323.24 μs |  17.72 μs | baseline |         | 15067.0 |         - |          NA |
-| Managed             | random-4MB           |   156.5 μs |    46.50 μs |   2.55 μs |     -44% |    5.9% | 26797.1 |         - |          NA |
-| ManagedCompressions | random-4MB           |   151.0 μs |    25.87 μs |   1.42 μs |     -46% |    5.7% | 27785.0 |         - |          NA |
-|                     |                      |            |             |           |          |         |         |           |             |
-| Native              | text-8MB             | 1,488.4 μs |    12.43 μs |   0.68 μs | baseline |         |  5636.1 |         - |          NA |
-| Managed             | text-8MB             | 1,541.7 μs |    16.80 μs |   0.92 μs |      +4% |    0.1% |  5441.3 |         - |          NA |
-| ManagedCompressions | text-8MB             | 1,483.0 μs |    74.10 μs |   4.06 μs |      -0% |    0.2% |  5656.5 |         - |          NA |
+| Method  | DataSet              | Mean       | Error       | StdDev    | Ratio    | RatioSD | MB/s    | Allocated | Alloc Ratio |
+|-------- |--------------------- |-----------:|------------:|----------:|---------:|--------:|--------:|----------:|------------:|
+| Native  | compressible-8MB     | 1,253.6 μs |   151.71 μs |   8.32 μs | baseline |         |  6691.6 |         - |          NA |
+| Managed | compressible-8MB     | 1,261.9 μs |   315.50 μs |  17.29 μs |      +1% |    1.3% |  6647.5 |         - |          NA |
+|         |                      |            |             |           |          |         |         |           |             |
+| Native  | corelib              | 3,683.6 μs | 1,156.51 μs |  63.39 μs | baseline |         |  4949.9 |         - |          NA |
+| Managed | corelib              | 3,856.5 μs | 2,197.11 μs | 120.43 μs |      +5% |    3.1% |  4727.9 |         - |          NA |
+|         |                      |            |             |           |          |         |         |           |             |
+| Native  | corelib-64KB-blocks  | 4,096.7 μs |    42.20 μs |   2.31 μs | baseline |         |  4450.7 |         - |          NA |
+| Managed | corelib-64KB-blocks  | 4,197.3 μs |   111.38 μs |   6.11 μs |      +2% |    0.1% |  4344.0 |         - |          NA |
+|         |                      |            |             |           |          |         |         |           |             |
+| Native  | lz4-sources          |   172.3 μs |     4.41 μs |   0.24 μs | baseline |         |  5176.4 |         - |          NA |
+| Managed | lz4-sources          |   175.3 μs |     8.39 μs |   0.46 μs |      +2% |    0.3% |  5087.4 |         - |          NA |
+|         |                      |            |             |           |          |         |         |           |             |
+| Native  | lz4-sources-4KB-blocks |   206.1 μs |    34.24 μs |   1.88 μs | baseline |         |  4327.3 |         - |          NA |
+| Managed | lz4-sources-4KB-blocks |   203.1 μs |     5.85 μs |   0.32 μs |      -1% |    0.8% |  4392.6 |         - |          NA |
+|         |                      |            |             |           |          |         |         |           |             |
+| Native  | random-4MB           |   241.6 μs |     6.16 μs |   0.34 μs | baseline |         | 17360.6 |         - |          NA |
+| Managed | random-4MB           |   147.6 μs |     3.61 μs |   0.20 μs |     -39% |    0.2% | 28421.6 |         - |          NA |
+|         |                      |            |             |           |          |         |         |           |             |
+| Native  | text-8MB             | 1,506.9 μs |   239.14 μs |  13.11 μs | baseline |         |  5566.9 |         - |          NA |
+| Managed | text-8MB             | 1,535.2 μs |    20.07 μs |   1.10 μs |      +2% |    0.8% |  5464.0 |         - |          NA |
 
 ## Streams
 
