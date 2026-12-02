@@ -123,9 +123,28 @@ internal static unsafe class LZ4HC
         public readonly uint[] HashTable = GC.AllocateUninitializedArray<uint>(HASHTABLESIZE, pinned: true);
         public readonly ushort[] ChainTable = GC.AllocateUninitializedArray<ushort>(MAXD, pinned: true);
         public readonly Optimal[] Opt = GC.AllocateUninitializedArray<Optimal>(LZ4_OPT_NUM + TRAILING_LITERALS, pinned: true);
+
+        /// <summary>
+        /// Single-shot compression : the index the next call can start at without clearing the tables, at least 64 KB past
+        /// every index they hold ; 0 when they must be cleared (new, or used by a frame).
+        /// </summary>
+        public uint NextIndex;
     }
 
+    /// <summary>Highest index a single-shot call may reach without clearing the tables (indexes stay below 2 GB).</summary>
+    private const uint ReuseIndexLimit = 0x7FFF0000 - (64 * KB);
+
     [ThreadStatic] private static Workspace? t_workspace;
+
+    /// <summary>Tests : where the next single-shot call of this thread starts (0 : the tables will be cleared).</summary>
+    internal static uint SingleShotNextIndex
+    {
+        get => (t_workspace ??= new Workspace()).NextIndex;
+        set => (t_workspace ??= new Workspace()).NextIndex = value;
+    }
+
+    /// <summary>Tests : the highest index a single-shot call reaches without clearing the tables.</summary>
+    internal const uint SingleShotReuseLimit = ReuseIndexLimit;
 
     // ---------------------------------------------------------------- hashing
 
@@ -177,23 +196,37 @@ internal static unsafe class LZ4HC
         }
 
         Workspace ws = t_workspace ??= new Workspace();
+        CParams cParam = GetCLevelParams(compressionLevel);
         fixed (uint* hashTable = ws.HashTable)
         fixed (ushort* chainTable = ws.ChainTable)
         fixed (Optimal* opt = ws.Opt)
         {
-            // LZ4_initStreamHC() : the state is zeroed ; LZ4HC_init_internal() : indexes start at 64 KB
-            new Span<uint>(hashTable, HASHTABLESIZE).Clear();
-            new Span<ushort>(chainTable, MAXD).Clear();
+            // LZ4_initStreamHC() : the state is zeroed ; LZ4HC_init_internal() : indexes start at 64 KB.
+            // The hash chain and the optimal parser (levels 3 to 12) skip the clearing when the tables hold only indexes at
+            // least 64 KB below the start : the search rejects every candidate below the start (lowestMatchIndex), and a
+            // chain entry from such an index is clamped to LZ4_DISTANCE_MAX, as from a zeroed entry. Same output, as native
+            // gives when a state is reused without being cleared. Level 2 (lz4mid) keeps a zeroed state.
+            uint startIndex = ws.NextIndex;
+            if (cParam.Strat == Strategy.Mid || startIndex == 0 || (ulong)startIndex + (uint)srcSize > ReuseIndexLimit)
+            {
+                new Span<uint>(hashTable, HASHTABLESIZE).Clear();
+                new Span<ushort>(chainTable, MAXD).Clear();
+                startIndex = 64 * KB;
+            }
+
+            ws.NextIndex = 0;   // until this call completes
             Ctx ctx;
             ctx.HashTable = hashTable;
             ctx.ChainTable = chainTable;
-            ctx.DictLimit = 64 * KB;
-            ctx.LowLimit = 64 * KB;
-            ctx.NextToUpdate = 64 * KB;
+            ctx.DictLimit = startIndex;
+            ctx.LowLimit = startIndex;
+            ctx.NextToUpdate = startIndex;
             ctx.FavorDecSpeed = favorDecSpeed;
             ctx.Opt = opt;
 
-            return CompressWithStrategy(ref ctx, GetCLevelParams(compressionLevel), ref src, ref src, ref dst, srcSize, dstCapacity, limit);
+            int result = CompressWithStrategy(ref ctx, cParam, ref src, ref src, ref dst, srcSize, dstCapacity, limit);
+            ws.NextIndex = startIndex + (uint)srcSize + (64 * KB);
+            return result;
         }
     }
 
@@ -234,6 +267,7 @@ internal static unsafe class LZ4HC
     /// <summary>LZ4F_initLZ4State() + LZ4F_startStream() : zeroed tables, compression level, favorDecSpeed.</summary>
     public static void BeginFrame(ref FrameState state, Workspace ws, int compressionLevel, bool favorDecSpeed)
     {
+        ws.NextIndex = 0;   // the frame fills the tables with its own indexes
         state = default;
         // pinned arrays (pinned object heap) : their address is stable
         state.Ctx.HashTable = (uint*)AsPointer(ref MemoryMarshal.GetArrayDataReference(ws.HashTable));
@@ -846,10 +880,121 @@ internal static unsafe class LZ4HC
         Untested, Not, Confirmed
     }
 
+    // compile-time switches of the search : generic value-type parameters are specialized by the JIT, so that each
+    // instantiation keeps only its own branches, as the C version relies on inlining with constant arguments for.
+    internal interface IFlag
+    {
+        static abstract bool Value { get; }
+    }
+    internal struct On : IFlag
+    {
+        public static bool Value => true;
+    }
+    internal struct Off : IFlag
+    {
+        public static bool Value => false;
+    }
+
+    /// <summary>State a repeated pattern updates, out of the search loop (<see cref="AnalyzePattern"/>).</summary>
+    private struct PatternState
+    {
+        public uint MatchIndex;
+        public int Longest;
+        public int Offset;
+        public Repeat Repeat;
+        public nuint SrcPatternLength;
+    }
+
+    private const int PatternFollowChain = 0;   // not a usable pattern : follow the chain as usual
+    private const int PatternContinue = 1;      // the search goes on at state.MatchIndex
+    private const int PatternStop = 2;          // the search ends
+
+    /// <summary>
+    /// The pattern analysis of LZ4HC_InsertAndGetWiderMatch() : the candidate is one position past another of the same hash,
+    /// maybe a repeated pattern, which the chain would walk a position at a time. Rare : a method of its own, so that the
+    /// search loop keeps its values in registers ; the state it updates goes through <paramref name="state"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int AnalyzePattern(ref Ctx hc4, ref byte prefixPtr, ref byte ip, ref byte iHighLimit, uint pattern,
+        uint lowestMatchIndex, uint ipIndex, int lookBackLength, ref PatternState state)
+    {
+        uint prefixIdx = hc4.DictLimit;
+        uint matchCandidateIdx = state.MatchIndex - 1;
+        // may be a repeated pattern
+        if (state.Repeat == Repeat.Untested)
+        {
+            if ((((pattern & 0xFFFF) == (pattern >> 16)) & ((pattern & 0xFF) == (pattern >> 24))))
+            {
+                state.Repeat = Repeat.Confirmed;
+                state.SrcPatternLength = CountPattern(ref Add(ref ip, sizeof(uint)), ref iHighLimit, pattern) + sizeof(uint);
+            }
+            else
+            {
+                state.Repeat = Repeat.Not;
+            }
+        }
+
+        if (!((state.Repeat == Repeat.Confirmed) && (matchCandidateIdx >= lowestMatchIndex)
+            && ProtectDictEnd(prefixIdx, matchCandidateIdx)
+            && PatternSegment(ref hc4, ref prefixPtr, matchCandidateIdx, pattern, ref iHighLimit, lowestMatchIndex,
+                              out nuint forwardPatternLength, out nuint backLength)))
+        {
+            return PatternFollowChain;
+        }
+
+        nuint srcPatternLength = state.SrcPatternLength;
+        nuint currentSegmentLength = backLength + forwardPatternLength;
+        bool fullPatternFits = (currentSegmentLength >= srcPatternLength)
+                               && (forwardPatternLength <= srcPatternLength);
+        uint newMatchIndex = fullPatternFits
+            ? matchCandidateIdx + (uint)forwardPatternLength - (uint)srcPatternLength
+            : matchCandidateIdx - (uint)backLength;
+        if (!ProtectDictEnd(prefixIdx, newMatchIndex))
+        {
+            state.MatchIndex = prefixIdx;
+            return PatternContinue;
+        }
+
+        uint matchIndex = newMatchIndex;
+        if (!fullPatternFits && lookBackLength == 0)
+        {
+            // no back possible : the match length is known
+            nuint maxML = Math.Min(currentSegmentLength, srcPatternLength);
+            if ((nuint)state.Longest < maxML)
+            {
+                if ((ulong)ipIndex - matchIndex > LZ4_DISTANCE_MAX)
+                {
+                    return PatternStop;
+                }
+
+                state.Longest = (int)maxML;
+                state.Offset = (int)(ipIndex - matchIndex);
+            }
+
+            uint distToNextPattern = hc4.ChainTable[(ushort)matchIndex];
+            if (distToNextPattern > matchIndex)
+            {
+                return PatternStop;   // avoid overflow
+            }
+
+            matchIndex -= distToNextPattern;
+        }
+
+        state.MatchIndex = matchIndex;
+        return PatternContinue;
+    }
+
     /// <summary>LZ4HC_InsertAndGetWiderMatch() : noDictCtx.</summary>
+    /// <remarks>
+    /// The search loop keeps the 2 bytes a candidate must match to be longer (at longest - 1) and their position relative to
+    /// the candidate, refreshed when <c>longest</c> grows, and leaves the pattern analysis to <see cref="AnalyzePattern"/>.
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Match InsertAndGetWiderMatch(ref Ctx hc4, ref byte prefixPtr, ref byte ip, ref byte iLowLimit, ref byte iHighLimit,
-        int longest, int maxNbAttempts, bool patternAnalysis, bool chainSwap, bool favorDecSpeed)
+    private static Match InsertAndGetWiderMatch<TPattern, TSwap, TFavor>(ref Ctx hc4, ref byte prefixPtr, ref byte ip, ref byte iLowLimit,
+        ref byte iHighLimit, int longest, int maxNbAttempts)
+        where TPattern : struct, IFlag
+        where TSwap : struct, IFlag
+        where TFavor : struct, IFlag
     {
         ushort* chainTable = hc4.ChainTable;
         uint* hashTable = hc4.HashTable;
@@ -863,45 +1008,68 @@ internal static unsafe class LZ4HC
         uint matchChainPos = 0;
         uint pattern = ReadUnaligned<uint>(ref ip);
         uint matchIndex;
-        Repeat repeat = Repeat.Untested;
-        nuint srcPatternLength = 0;
         int offset = 0, sBack = 0;
+
+        // repeat and srcPatternLength are used only by the pattern analysis : kept in its state (memory), not in registers
+        PatternState state;
+        state.MatchIndex = 0;
+        state.Longest = 0;
+        state.Offset = 0;
+        state.Repeat = Repeat.Untested;
+        state.SrcPatternLength = 0;
+
+        // LZ4_read16(iLowLimit + longest - 1) == LZ4_read16(matchPtr - lookBackLength + longest - 1) : the needle, and its
+        // position from the candidate, change only with longest
+        ushort needle = ReadUnaligned<ushort>(ref Add(ref iLowLimit, longest - 1));
+        nint needleOffset = longest - 1 - lookBackLength;
 
         // First Match
         Insert(ref hc4, ref prefixPtr, ref ip);
         matchIndex = hashTable[HashPtr(ref ip)];
 
-        while ((matchIndex >= lowestMatchIndex) && (nbAttempts > 0) && (longest < maxLength))
+        // longest < maxLength is tested where longest grows, not on every candidate : once longest reaches maxLength, the rest
+        // of the iteration can't change the match found (the pattern analysis only lengthens a match without look back, which
+        // then can't be longer than maxLength), so leaving right away gives the same result.
+        if (longest >= maxLength)
+        {
+            nbAttempts = 0;
+        }
+
+        while ((matchIndex >= lowestMatchIndex) && (nbAttempts > 0))
         {
             int matchLength = 0;
             nbAttempts--;
-            if (favorDecSpeed && (ipIndex - matchIndex < 8))
+            if (TFavor.Value && (ipIndex - matchIndex < 8))
             {
                 // favorDecSpeed intentionally skips matches with offset < 8
             }
             else
             {
                 // within current Prefix (matchIndex >= lowestMatchIndex >= prefixIdx : no extDict)
-                ref byte matchPtr = ref Add(ref prefixPtr, matchIndex - prefixIdx);
-                // LZ4_read16(iLowLimit + longest - 1) == LZ4_read16(matchPtr - lookBackLength + longest - 1)
-                if (ReadUnaligned<ushort>(ref Add(ref iLowLimit, longest - 1)) == ReadUnaligned<ushort>(ref Add(ref matchPtr, longest - 1 - lookBackLength)))
+                ref byte matchPtr = ref Add(ref prefixPtr, (nint)(matchIndex - prefixIdx));
+                if (ReadUnaligned<ushort>(ref Add(ref matchPtr, needleOffset)) == needle
+                    && ReadUnaligned<uint>(ref matchPtr) == pattern)
                 {
-                    if (ReadUnaligned<uint>(ref matchPtr) == pattern)
+                    int back = lookBackLength != 0 ? CountBack(ref ip, ref matchPtr, ref iLowLimit, ref prefixPtr) : 0;
+                    matchLength = MINMATCH + (int)Count(ref Add(ref ip, MINMATCH), ref Add(ref matchPtr, MINMATCH), ref iHighLimit);
+                    matchLength -= back;
+                    if (matchLength > longest)
                     {
-                        int back = lookBackLength != 0 ? CountBack(ref ip, ref matchPtr, ref iLowLimit, ref prefixPtr) : 0;
-                        matchLength = MINMATCH + (int)Count(ref Add(ref ip, MINMATCH), ref Add(ref matchPtr, MINMATCH), ref iHighLimit);
-                        matchLength -= back;
-                        if (matchLength > longest)
+                        longest = matchLength;
+                        offset = (int)(ipIndex - matchIndex);
+                        sBack = back;
+                        if (longest >= maxLength)
                         {
-                            longest = matchLength;
-                            offset = (int)(ipIndex - matchIndex);
-                            sBack = back;
+                            break;
                         }
+
+                        needle = ReadUnaligned<ushort>(ref Add(ref iLowLimit, longest - 1));
+                        needleOffset = longest - 1 - lookBackLength;
                     }
                 }
             }
 
-            if (chainSwap && matchLength == longest && matchIndex + (uint)longest <= ipIndex)
+            if (TSwap.Value && matchLength == longest && matchIndex + (uint)longest <= ipIndex)
             {
                 // better match => select a better chain
                 uint distanceToNextMatch = SparsestChain(chainTable, matchIndex, longest, ref matchChainPos);
@@ -917,72 +1085,48 @@ internal static unsafe class LZ4HC
                 }
             }
 
+            uint distNextMatch = chainTable[(ushort)matchIndex];
+            if (TPattern.Value && distNextMatch == 1 && matchChainPos == 0 && state.Repeat != Repeat.Not)
             {
-                uint distNextMatch = chainTable[(ushort)matchIndex];
-                if (patternAnalysis && distNextMatch == 1 && matchChainPos == 0)
+                state.MatchIndex = matchIndex;
+                state.Longest = longest;
+                state.Offset = offset;
+                int next = AnalyzePattern(ref hc4, ref prefixPtr, ref ip, ref iHighLimit, pattern, lowestMatchIndex, ipIndex,
+                    lookBackLength, ref state);
+                if (next == PatternStop)
                 {
-                    uint matchCandidateIdx = matchIndex - 1;
-                    // may be a repeated pattern
-                    if (repeat == Repeat.Untested)
-                    {
-                        if ((((pattern & 0xFFFF) == (pattern >> 16)) & ((pattern & 0xFF) == (pattern >> 24))))
-                        {
-                            repeat = Repeat.Confirmed;
-                            srcPatternLength = CountPattern(ref Add(ref ip, sizeof(uint)), ref iHighLimit, pattern) + sizeof(uint);
-                        }
-                        else
-                        {
-                            repeat = Repeat.Not;
-                        }
-                    }
-                    if ((repeat == Repeat.Confirmed) && (matchCandidateIdx >= lowestMatchIndex)
-                        && ProtectDictEnd(prefixIdx, matchCandidateIdx)
-                        && PatternSegment(ref hc4, ref prefixPtr, matchCandidateIdx, pattern, ref iHighLimit, lowestMatchIndex,
-                                          out nuint forwardPatternLength, out nuint backLength))
-                    {
-                        nuint currentSegmentLength = backLength + forwardPatternLength;
-                        bool fullPatternFits = (currentSegmentLength >= srcPatternLength)
-                                               && (forwardPatternLength <= srcPatternLength);
-                        uint newMatchIndex = fullPatternFits
-                            ? matchCandidateIdx + (uint)forwardPatternLength - (uint)srcPatternLength
-                            : matchCandidateIdx - (uint)backLength;
-                        if (!ProtectDictEnd(prefixIdx, newMatchIndex))
-                        {
-                            matchIndex = prefixIdx;
-                            continue;
-                        }
-                        matchIndex = newMatchIndex;
-                        if (!fullPatternFits && lookBackLength == 0)
-                        {
-                            // no back possible : the match length is known
-                            nuint maxML = Math.Min(currentSegmentLength, srcPatternLength);
-                            if ((nuint)longest < maxML)
-                            {
-                                if ((ulong)ByteOffset(ref prefixPtr, ref ip) + prefixIdx - matchIndex > LZ4_DISTANCE_MAX)
-                                {
-                                    break;
-                                }
-
-                                longest = (int)maxML;
-                                offset = (int)(ipIndex - matchIndex);
-                            }
-                            {
-                                uint distToNextPattern = chainTable[(ushort)matchIndex];
-                                if (distToNextPattern > matchIndex)
-                                {
-                                    break;   // avoid overflow
-                                }
-
-                                matchIndex -= distToNextPattern;
-                            }
-                        }
-                        continue;
-                    }
+                    longest = state.Longest;   // a pattern may have lengthened the match before the search stopped
+                    offset = state.Offset;
+                    break;
                 }
+
+                if (next == PatternContinue)
+                {
+                    matchIndex = state.MatchIndex;
+                    if (state.Longest != longest)
+                    {
+                        longest = state.Longest;
+                        offset = state.Offset;
+                        if (longest >= maxLength)
+                        {
+                            break;
+                        }
+
+                        needle = ReadUnaligned<ushort>(ref Add(ref iLowLimit, longest - 1));
+                        needleOffset = longest - 1 - lookBackLength;
+                    }
+
+                    continue;
+                }
+
+                // not a usable pattern : follow the chain, whose entry is 1 here (matchChainPos is 0), so that the entry need
+                // not be kept across the call
+                matchIndex -= 1;
+                continue;
             }
 
-            // follow current chain
-            matchIndex -= chainTable[(ushort)(matchIndex + matchChainPos)];
+            // follow current chain (without chain swap, matchChainPos stays 0 : the entry just read)
+            matchIndex -= TSwap.Value ? chainTable[(ushort)(matchIndex + matchChainPos)] : distNextMatch;
         }
 
         Match md;
@@ -995,9 +1139,15 @@ internal static unsafe class LZ4HC
     // ---------------------------------------------------------------- hash chain (levels 3-9)
 
     private static int CompressHashChain(ref Ctx ctx, ref byte prefixPtr, ref byte src, ref byte dst, int inputSize, int maxOutputSize,
+        int maxNbAttempts, bool limit) =>
+        maxNbAttempts > 128   // levels 9+ : pattern analysis
+            ? CompressHashChain<On>(ref ctx, ref prefixPtr, ref src, ref dst, inputSize, maxOutputSize, maxNbAttempts, limit)
+            : CompressHashChain<Off>(ref ctx, ref prefixPtr, ref src, ref dst, inputSize, maxOutputSize, maxNbAttempts, limit);
+
+    private static int CompressHashChain<TPattern>(ref Ctx ctx, ref byte prefixPtr, ref byte src, ref byte dst, int inputSize, int maxOutputSize,
         int maxNbAttempts, bool limit)
+        where TPattern : struct, IFlag
     {
-        bool patternAnalysis = maxNbAttempts > 128;   // levels 9+
 
         ref byte ip = ref src;
         ref byte anchor = ref ip;
@@ -1026,7 +1176,7 @@ internal static unsafe class LZ4HC
         // Main Loop
         while (!IsAddressGreaterThan(ref ip, ref mflimit))
         {
-            m1 = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref ip, ref ip, ref matchlimit, MINMATCH - 1, maxNbAttempts, patternAnalysis, false, false);
+            m1 = InsertAndGetWiderMatch<TPattern, Off, Off>(ref ctx, ref prefixPtr, ref ip, ref ip, ref matchlimit, MINMATCH - 1, maxNbAttempts);
             if (m1.Len < MINMATCH)
             {
                 ip = ref Add(ref ip, 1);
@@ -1042,8 +1192,8 @@ internal static unsafe class LZ4HC
             if (m1.Len <= ByteOffset(ref ip, ref mflimit))   // ip + m1.len <= mflimit
             {
                 start2 = ref Add(ref ip, m1.Len - 2);
-                m2 = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref start2, ref ip, ref matchlimit, m1.Len,
-                                            maxNbAttempts, patternAnalysis, false, false);
+                m2 = InsertAndGetWiderMatch<TPattern, Off, Off>(ref ctx, ref prefixPtr, ref start2, ref ip, ref matchlimit, m1.Len,
+                                                                maxNbAttempts);
                 start2 = ref Add(ref start2, m2.Back);
             }
             else
@@ -1105,8 +1255,8 @@ internal static unsafe class LZ4HC
                 if (m2.Len <= ByteOffset(ref start2, ref mflimit))   // start2 + m2.len <= mflimit
                 {
                     start3 = ref Add(ref start2, m2.Len - 3);
-                    m3 = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref start3, ref start2, ref matchlimit, m2.Len,
-                                                maxNbAttempts, patternAnalysis, false, false);
+                    m3 = InsertAndGetWiderMatch<TPattern, Off, Off>(ref ctx, ref prefixPtr, ref start3, ref start2, ref matchlimit, m2.Len,
+                                                                    maxNbAttempts);
                     start3 = ref Add(ref start3, m3.Back);
                 }
                 else
@@ -1247,7 +1397,9 @@ internal static unsafe class LZ4HC
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Match FindLongestMatch(ref Ctx ctx, ref byte prefixPtr, ref byte ip, ref byte iHighLimit, int nbSearches, bool favorDecSpeed)
     {
-        Match md = InsertAndGetWiderMatch(ref ctx, ref prefixPtr, ref ip, ref ip, ref iHighLimit, MINMATCH - 1, nbSearches, true, true, favorDecSpeed);
+        Match md = favorDecSpeed
+            ? InsertAndGetWiderMatch<On, On, On>(ref ctx, ref prefixPtr, ref ip, ref ip, ref iHighLimit, MINMATCH - 1, nbSearches)
+            : InsertAndGetWiderMatch<On, On, Off>(ref ctx, ref prefixPtr, ref ip, ref ip, ref iHighLimit, MINMATCH - 1, nbSearches);
         if (md.Len < MINMATCH)
         {
             return default;

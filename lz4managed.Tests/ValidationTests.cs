@@ -327,6 +327,54 @@ public unsafe class ValidationTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// Single-shot HC calls reuse the tables of the thread's workspace without clearing them (levels 3 to 12) : consecutive
+    /// calls, mixing levels (lz4mid, hash chain, optimal parser), sizes, frames on the same workspace, and start indexes high
+    /// or at the reuse limit, must each give the output of a fresh native state.
+    /// </summary>
+    [Fact]
+    public void CompressHC_ConsecutiveCallsReusingTables_AreIdenticalToNative()
+    {
+        byte[][] inputs =
+        [
+            TestData.Text(70_000, 1), TestData.Compressible(100, 2, 0.6), TestData.Text(4096, 3), TestData.Compressible(300_000, 4, 0.6),
+            TestData.Text(13, 5), TestData.Text(65_547, 6), TestData.Compressible(65_536, 7, 0.9), TestData.Zeros(200_000),
+        ];
+        int[] levels = [9, 2, 12, 4, 9, 10, 3, 9, 11, 6];
+        uint[] startIndexes = [0, 1u << 30, LZ4Managed.Internal.LZ4HC.SingleShotReuseLimit - 100_000, LZ4Managed.Internal.LZ4HC.SingleShotReuseLimit - 10];
+        int calls = 0;
+        foreach (uint startIndex in startIndexes)
+        {
+            if (startIndex != 0)
+            {
+                LZ4Managed.Internal.LZ4HC.SingleShotNextIndex = startIndex;
+            }
+
+            for (int i = 0; i < 30; i++)
+            {
+                byte[] src = inputs[(i * 5 + (int)(startIndex % 7)) % inputs.Length];
+                int level = levels[(i * 3 + 1) % levels.Length];
+                if (i % 11 == 10)
+                {
+                    // a frame on the thread's workspace in between : its indexes fill the same tables
+                    byte[] frame = LZ4Frame.Compress(src, new LZ4FrameOptions { CompressionLevel = level });
+                    Assert.True(src.AsSpan().SequenceEqual(LZ4Frame.Decompress(frame)));
+                }
+
+                int bound = LZ4Codec.CompressBound(src.Length);
+                var expected = new byte[bound];
+                int expectedSize = NativeCompressHC(src, expected, level);
+                var actual = new byte[bound];
+                int actualSize = LZ4Codec.CompressHC(src, actual, level);
+                Assert.True(expectedSize == actualSize && expected.AsSpan(0, expectedSize).SequenceEqual(actual.AsSpan(0, actualSize)),
+                    $"start={startIndex} call={i} level={level} size={src.Length} : native {expectedSize}, managed {actualSize}");
+                calls++;
+            }
+        }
+
+        output.WriteLine($"{calls} calls");
+    }
+
     /// <summary>The benchmark's native baseline (reused extended state) must produce the same output as LZ4_compress_HC().</summary>
     [Theory]
     [InlineData(2)]
