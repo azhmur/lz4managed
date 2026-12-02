@@ -17,7 +17,12 @@ var config = DefaultConfig.Instance
     .AddDiagnoser(MemoryDiagnoser.Default)
     .AddExporter(MarkdownExporter.GitHub)
     .WithSummaryStyle(SummaryStyle.Default.WithRatioStyle(RatioStyle.Percentage))
-    .WithOrderer(new BenchmarkDotNet.Order.DefaultOrderer(BenchmarkDotNet.Order.SummaryOrderPolicy.Declared));
+    .WithOrderer(new BenchmarkDotNet.Order.DefaultOrderer(BenchmarkDotNet.Order.SummaryOrderPolicy.Declared))
+    // ManagedCompressions.Lz4 only where its output is that of native lz4 : CompressHC at level 9 (see CompressHC)
+    .AddFilter(new BenchmarkDotNet.Filters.SimpleFilter(b =>
+        b.Descriptor.WorkloadMethod.Name != "ManagedCompressions"
+        || b.Descriptor.Type != typeof(CompressHC)
+        || (b.Parameters["Level"] is int level && level == CompressHC.ManagedCompressionsLevel)));
 
 BenchmarkSwitcher.FromAssembly(typeof(CodecBenchmarkBase).Assembly).Run(args, config);
 

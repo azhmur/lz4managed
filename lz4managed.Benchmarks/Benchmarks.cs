@@ -109,9 +109,41 @@ public class CompressHC : CodecBenchmarkBase
 
         return total;
     }
+
+    /// <summary>
+    /// ManagedCompressions.Lz4 (a fully managed port of lz4 1.10.0), run at level 9 only (Program.cs filters the other
+    /// levels) : the one HC level where its blocks are byte-identical to native lz4 1.11.1 on every data set. At levels 2
+    /// and 12 its output differs (larger at level 2), so its time would not measure the same work.
+    /// </summary>
+    [Benchmark]
+    public long ManagedCompressions()
+    {
+        long total = 0;
+        foreach (var b in Blocks)
+        {
+            total += _mc!.Compress(b, Dst);
+        }
+
+        return total;
+    }
+
+    private global::ManagedCompressions.Lz4.Lz4Compressor? _mc;
+
+    [GlobalSetup(Target = nameof(ManagedCompressions))]
+    public void SetupManagedCompressions()
+    {
+        SetupBlocks();
+        _mc = new global::ManagedCompressions.Lz4.Lz4Compressor(Level);   // its levels 2 to 12 are LZ4_compress_HC's
+    }
+
+    /// <summary>The only level <see cref="ManagedCompressions"/> runs at.</summary>
+    public const int ManagedCompressionsLevel = 9;
 }
 
-/// <summary>LZ4.Block.Decompress() (LZ4_decompress_safe) vs LZ4Codec.Decompress(), on blocks compressed by the fast compressor.</summary>
+/// <summary>
+/// LZ4.Block.Decompress() (LZ4_decompress_safe) vs LZ4Codec.Decompress() and ManagedCompressions.Lz4, on blocks compressed by
+/// the fast compressor.
+/// </summary>
 public class Decompress : CodecBenchmarkBase
 {
     private byte[][] _compressed = [];
@@ -148,6 +180,23 @@ public class Decompress : CodecBenchmarkBase
         for (int i = 0; i < _compressed.Length; i++)
         {
             total += LZ4Codec.Decompress(_compressed[i], _out.AsSpan(0, Blocks[i].Count));
+        }
+
+        return total;
+    }
+    /// <summary>ManagedCompressions.Lz4's block decoder : it decodes every data set correctly.</summary>
+    [Benchmark]
+    public long ManagedCompressions()
+    {
+        long total = 0;
+        for (int i = 0; i < _compressed.Length; i++)
+        {
+            if (!global::ManagedCompressions.Lz4.Lz4Block.TryDecompress(_compressed[i], _out.AsSpan(0, Blocks[i].Count), out int written))
+            {
+                throw new InvalidDataException("ManagedCompressions.Lz4 : decompression failed");
+            }
+
+            total += written;
         }
 
         return total;
