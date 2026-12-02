@@ -1,4 +1,4 @@
-# lz4managed
+# LZ4.Managed
 
 A fully managed C# port of the [LZ4](https://github.com/lz4/lz4) compression library (block and frame formats), ported
 from the native reference implementation in the `lz4` git submodule (`lz4/lib/lz4.c`, `lz4hc.c`, `lz4frame.c`, v1.11.2).
@@ -7,10 +7,16 @@ The port keeps the reference algorithms unchanged: **its compressed output is by
 level and parameter, for blocks and frames. Tests check this against native lz4 from the
 [NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4) NuGet package (lz4 v1.11.1).
 
+```
+dotnet add package LZ4.Managed
+```
+
+The package targets .NET 11 and has no native code. Its only dependency is `System.IO.Hashing` (XXH32 frame checksums).
+
 ## API
 
 ```csharp
-using LZ4Managed;
+using LZ4.Managed;
 
 int bound = LZ4Codec.CompressBound(src.Length);
 byte[] dst = new byte[bound];
@@ -211,23 +217,23 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 | Path | Content |
 |---|---|
 | `lz4/` | git submodule : reference C implementation (source of the port, and test data) |
-| `lz4managed/` | the managed library (`LZ4Managed.dll`) |
-| `lz4managed/Internal/LZ4Fast.cs` | port of `LZ4_compress_generic_validated()` (byU16 / byU32 tables, JIT-specialized by generic value-type directives) |
-| `lz4managed/Internal/LZ4HC.cs` | port of `lz4hc.c` (single-shot) |
-| `lz4managed/Internal/LZ4Decoder.cs` | port of `LZ4_decompress_generic()` |
-| `lz4managed/Internal/LZ4FrameEncoder.cs` | port of `LZ4F_compressFrame()` (frame header, blocks, footer) ; block encoder shared with the encoder stream |
-| `lz4managed/LZ4FrameEncoderStream.cs`, `LZ4FrameDecoderStream.cs` | frame streams |
-| `lz4managed/Internal/LZ4FrameDecoder.cs` | frame decoder, with the checks of `LZ4F_decompress()` |
+| `LZ4.Managed/` | the managed library (`LZ4.Managed.dll`) |
+| `LZ4.Managed/Internal/LZ4Fast.cs` | port of `LZ4_compress_generic_validated()` (byU16 / byU32 tables, JIT-specialized by generic value-type directives) |
+| `LZ4.Managed/Internal/LZ4HC.cs` | port of `lz4hc.c` (single-shot) |
+| `LZ4.Managed/Internal/LZ4Decoder.cs` | port of `LZ4_decompress_generic()` |
+| `LZ4.Managed/Internal/LZ4FrameEncoder.cs` | port of `LZ4F_compressFrame()` (frame header, blocks, footer) ; block encoder shared with the encoder stream |
+| `LZ4.Managed/LZ4FrameEncoderStream.cs`, `LZ4FrameDecoderStream.cs` | frame streams |
+| `LZ4.Managed/Internal/LZ4FrameDecoder.cs` | frame decoder, with the checks of `LZ4F_decompress()` |
 | `System.IO.Hashing.XxHash32` | standard XXH32 implementation for frame checksums |
 | `shared/` | test data generators |
-| `lz4managed.Tests/` | validation of the managed port against native lz4 from NativeCompressions.LZ4 (xunit) |
-| `lz4managed.Benchmarks/` | throughput comparison managed vs native (NativeCompressions.LZ4 package) |
+| `LZ4.Managed.Tests/` | validation of the managed port against native lz4 from NativeCompressions.LZ4 (xunit) |
+| `LZ4.Managed.Benchmarks/` | throughput comparison managed vs native (NativeCompressions.LZ4 package) |
 
 ## Build, test, benchmark
 
 The tests and benchmarks require only the .NET 11 SDK (x64). Both compare against native lz4 from the
 [NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4) NuGet package (lz4 v1.11.1), the
-native lz4 that .NET applications use. The tests use its public `LZ4` class for frames (`lz4managed.Tests/NativeFrames.cs`
+native lz4 that .NET applications use. The tests use its public `LZ4` class for frames (`LZ4.Managed.Tests/NativeFrames.cs`
 converts the options) and block decoding. Its raw bindings (`LZ4NativeMethods`) cover what the public API lacks: block
 compression at an acceleration other than 1, at HC levels and with a dictionary, and native return codes where the
 public API throws. A few lz4 functions are not exported by the package's library (`LZ4_favorDecompressionSpeed`,
@@ -237,13 +243,13 @@ data.
 
 ```
 git submodule update --init
-dotnet test  lz4managed.Tests -c Release
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *                 # all BenchmarkDotNet benchmarks
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *CompressHC*      # one class (see below)
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *Stream*          # stream benchmarks only
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter * --job short     # quicker, less precise
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* --inProcess --affinity 16 --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~5 min block run
-dotnet run   --project lz4managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* *.StreamCompress* *.StreamDecompress* --inProcess --affinity 16 --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~10 min run used for benchmark-results.md
+dotnet test  LZ4.Managed.Tests -c Release
+dotnet run   --project LZ4.Managed.Benchmarks -c Release -- --filter *                 # all BenchmarkDotNet benchmarks
+dotnet run   --project LZ4.Managed.Benchmarks -c Release -- --filter *CompressHC*      # one class (see below)
+dotnet run   --project LZ4.Managed.Benchmarks -c Release -- --filter *Stream*          # stream benchmarks only
+dotnet run   --project LZ4.Managed.Benchmarks -c Release -- --filter * --job short     # quicker, less precise
+dotnet run   --project LZ4.Managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* --inProcess --affinity 16 --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~5 min block run
+dotnet run   --project LZ4.Managed.Benchmarks -c Release -- --filter *.CompressFast* *.CompressHC* *.Decompress* *.StreamCompress* *.StreamDecompress* --inProcess --affinity 16 --warmupCount 1 --iterationCount 3 --iterationTime 100   # ~10 min run used for benchmark-results.md
 ```
 
 The benchmarks use [BenchmarkDotNet](https://benchmarkdotnet.org), with NativeCompressions as the baseline. The `Ratio` column is
@@ -266,6 +272,21 @@ once and reused. Each stream, the package's `LZ4Stream` and the managed ones, is
 The managed streams' buffers and LZ4 state come from pools, so a warm stream allocates only a few hundred bytes per
 frame. Native streaming output differs slightly from the managed stream's one-shot frames, so both sides do the same
 work, not the exact same bytes.
+
+### Releases
+
+Pushing a version tag publishes the package: `.github/workflows/publish.yml` builds, tests and packs `LZ4.Managed` with
+the tag's version, pushes it (with its symbols package) to nuget.org, and creates a GitHub release with both packages.
+A tag with a pre-release suffix (`v1.0.0-preview.1`) publishes a pre-release.
+
+```
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The workflow signs in to nuget.org with trusted publishing (GitHub OIDC, no stored API key). One-time setup: a trusted
+publishing policy on nuget.org for this repository and `publish.yml`, and the repository secret `NUGET_USER` set to the
+nuget.org user name. The build workflow packs the package on every push, so packaging problems show before a release.
 
 ### Validation tests
 
@@ -372,3 +393,11 @@ Plain `LZ4_compress_HC()` allocates its state on every call (`LZ4HC_HEAPMODE=1` 
 40% slower on 4 KB blocks. The managed code keeps its tables in reused per-thread buffers, and at levels 3 to 12 does
 not clear them between calls: each call numbers its positions past every index the tables hold, so the search rejects
 leftover entries as it would zeroed ones, and the output stays byte-identical.
+
+## License
+
+BSD 2-Clause (`LICENSE.txt`), the license of the LZ4 Library this is a port of: its copyright notice (Yann Collet) is
+kept alongside the port's. The dictionary trainer (`LZ4.Managed/Internal/FastCover.cs`) is adapted from Zstandard, under
+its BSD 3-Clause license (`LICENSE-Zstandard.txt`). The NuGet package carries both files; its license is
+`BSD-2-Clause AND BSD-3-Clause`. Nothing is taken from lz4's GPL-licensed command-line tool or tests (the tests only read
+lz4's sources as data).

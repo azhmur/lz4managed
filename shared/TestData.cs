@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace LZ4Managed.Reference;
+namespace LZ4.Managed.Reference;
 
 /// <summary>Deterministic sample generators, and real-world files, used by tests and benchmarks.</summary>
 internal static class TestData
@@ -133,11 +133,11 @@ internal static class TestData
     public static string FindRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "lz4managed.slnx")))
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "LZ4.Managed.slnx")))
         {
             dir = dir.Parent;
         }
 
-        return dir?.FullName ?? throw new DirectoryNotFoundException("repository root (lz4managed.slnx) not found");
+        return dir?.FullName ?? throw new DirectoryNotFoundException("repository root (LZ4.Managed.slnx) not found");
     }
 }

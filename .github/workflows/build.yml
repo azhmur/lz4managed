@@ -1,6 +1,9 @@
 name: Build and test
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']   # version tags run publish.yml
+  pull_request:
 
 permissions:
   contents: read
@@ -16,5 +19,7 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '11.0.x'
-      - run: dotnet build lz4managed.slnx --configuration Release --maxcpucount
-      - run: dotnet test lz4managed.slnx --configuration Release --no-build
+      - run: dotnet build LZ4.Managed.slnx --configuration Release --maxcpucount
+      - run: dotnet test LZ4.Managed.slnx --configuration Release --no-build
+      # the NuGet package must build on every change, not only at release time
+      - run: dotnet pack LZ4.Managed/LZ4.Managed.csproj --configuration Release --no-build --output artifacts

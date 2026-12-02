@@ -1,0 +1,65 @@
+name: Publish to NuGet
+
+# Pushing a version tag (v1.2.3, or v1.2.3-preview.1 for a pre-release) builds, tests and packs LZ4.Managed with that
+# version, publishes it to nuget.org, and attaches the packages to a GitHub release.
+#
+# nuget.org authentication : trusted publishing (GitHub OIDC, no long-lived API key). Set up once :
+#   1. nuget.org > your account > Trusted Publishing : add a policy for repository owner "azhmur",
+#      repository "lz4managed", workflow file "publish.yml".
+#   2. GitHub > repository Settings > Secrets and variables > Actions : add the secret NUGET_USER,
+#      your nuget.org user name (the profile name, not the e-mail address).
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write   # GitHub release
+  id-token: write   # OIDC token for NuGet trusted publishing
+
+jobs:
+  publish:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive   # the tests use the lz4 sources as data
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Version from the tag
+        id: version
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+            throw "Tag '$env:GITHUB_REF_NAME' is not v<major>.<minor>.<patch>[-<pre-release>]"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$($version.Contains('-').ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - run: dotnet build LZ4.Managed.slnx --configuration Release --maxcpucount -p:Version=${{ steps.version.outputs.version }}
+      - run: dotnet test LZ4.Managed.slnx --configuration Release --no-build
+      - run: dotnet pack LZ4.Managed/LZ4.Managed.csproj --configuration Release --no-build --output artifacts -p:Version=${{ steps.version.outputs.version }}
+
+      - name: NuGet login (trusted publishing)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      # pushes the .snupkg symbols package next to the .nupkg as well
+      - run: dotnet nuget push "artifacts/*.nupkg" --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+      - name: GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $packages = (Get-ChildItem artifacts -Include *.nupkg, *.snupkg -Recurse).FullName
+          $flags = @('--generate-notes', '--title', "LZ4.Managed ${{ steps.version.outputs.version }}")
+          if ('${{ steps.version.outputs.prerelease }}' -eq 'true') { $flags += '--prerelease' }
+          gh release create $env:GITHUB_REF_NAME @packages @flags

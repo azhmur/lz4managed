@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PlatformTarget>x64</PlatformTarget>
+    <Optimize>true</Optimize>
+    <DebugType>pdbonly</DebugType>
+    <DebugSymbols>true</DebugSymbols>
+    <RootNamespace>LZ4.Managed.Benchmarks</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" Version="0.16.0-preview.1" />
+    <PackageReference Include="ManagedCompressions.Lz4" Version="0.4.1" />
+    <!-- the native baseline : lz4 as shipped to .NET by Cysharp's NativeCompressions (64-bit libraries only) -->
+    <PackageReference Include="NativeCompressions.LZ4" Version="1.3.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LZ4.Managed\LZ4.Managed.csproj" />
+    <Compile Include="..\shared\*.cs" Link="shared\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

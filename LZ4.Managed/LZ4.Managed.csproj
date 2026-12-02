@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>LZ4.Managed</RootNamespace>
+    <AssemblyName>LZ4.Managed</AssemblyName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;CS1573;CS0419</NoWarn>
+  </PropertyGroup>
+
+  <!-- NuGet package : the version comes from the release tag (publish workflow : -p:Version=1.2.3) -->
+  <PropertyGroup>
+    <PackageId>LZ4.Managed</PackageId>
+    <Version>0.1.0-dev</Version>
+    <Authors>Anatoly Zhmur</Authors>
+    <Description>A fully managed C# port of LZ4 1.11: block and frame formats, fast and high compression (levels 1 to 12), dictionaries, streams and IBufferWriter APIs. No native code; compressed output is byte-identical to native lz4.</Description>
+    <PackageTags>lz4;lz4hc;compression;decompression;lz4-frame;managed</PackageTags>
+    <PackageLicenseExpression>BSD-2-Clause AND BSD-3-Clause</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/azhmur/lz4managed</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/azhmur/lz4managed</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\LICENSE.txt" Pack="true" PackagePath="\" />
+    <None Include="..\LICENSE-Zstandard.txt" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Hashing" Version="9.0.9" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="LZ4.Managed.Tests" />
+  </ItemGroup>
+
+</Project>
