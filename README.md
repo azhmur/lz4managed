@@ -11,7 +11,7 @@ level and parameter, for blocks and frames. Tests check this against native lz4 
 dotnet add package LZ4.Managed
 ```
 
-The package targets .NET 11 and has no native code. Its only dependency is `System.IO.Hashing` (XXH32 frame checksums).
+The package targets .NET 10, and runs on later versions too. It has no native code. Its only dependency is `System.IO.Hashing` (XXH32 frame checksums).
 
 ## API
 
@@ -231,7 +231,8 @@ One-shot APIs are limited to `LZ4Codec.MaxInputSize` (about 2 GB); the streams a
 
 ## Build, test, benchmark
 
-The tests and benchmarks require only the .NET 11 SDK (x64). Both compare against native lz4 from the
+The tests run on .NET 10, the lowest version the package supports, and the benchmarks on .NET 11: they need the
+.NET 11 SDK and the .NET 10 runtime (x64). Both compare against native lz4 from the
 [NativeCompressions.LZ4](https://www.nuget.org/packages/NativeCompressions.LZ4) NuGet package (lz4 v1.11.1), the
 native lz4 that .NET applications use. The tests use its public `LZ4` class for frames (`LZ4.Managed.Tests/NativeFrames.cs`
 converts the options) and block decoding. Its raw bindings (`LZ4NativeMethods`) cover what the public API lacks: block

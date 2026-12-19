@@ -40,9 +40,12 @@ jobs:
           fetch-depth: 0          # all tags, for the release number
           persist-credentials: false
 
+      # The .NET 11 SDK builds; the tests run on .NET 10, the lowest version the package supports.
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '11.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Version
         id: version
