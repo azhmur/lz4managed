@@ -127,4 +127,16 @@ public class FastCoverTests
         Assert.Equal(input.Length, decodedSize);
         Assert.Equal(input, decoded);
     }
+
+    [Fact]
+    public void PublicTrain_IsFastCover()
+    {
+        byte[] frequent = "frequent"u8.ToArray();
+        ReadOnlyMemory<byte>[] samples = ["rareword"u8.ToArray(), frequent, "short"u8.ToArray(), frequent];
+
+        Assert.Equal(FastCover.Train(samples, 15).Content.ToArray(), LZ4Dictionary.Train(samples, 15).Content.ToArray());
+        Assert.Equal(FastCover.Train(samples, 64, 6, 6).Content.ToArray(),
+            LZ4Dictionary.Train(samples, 64, matchLength: 6, segmentLength: 6).Content.ToArray());
+        Assert.Throws<ArgumentException>("samples", () => LZ4Dictionary.Train(["abc"u8.ToArray()]));
+    }
 }

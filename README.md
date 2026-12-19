@@ -102,7 +102,14 @@ byte[] data  = LZ4Frame.Decompress(frame, dictionary);            // also TryDec
 
 int size = LZ4Codec.Compress(src, dst, dictionary);               // blocks : LZ4_loadDictSlow + LZ4_compress_fast_continue
 int n    = LZ4Codec.Decompress(block, output, dictionary.Content.Span);   // LZ4_decompress_safe_usingDict
+
+var trained = LZ4Dictionary.Train(samples);                       // FastCover, from many typical messages
 ```
+
+- **Training:** `LZ4Dictionary.Train` builds the content from samples with FastCover, as zstd's
+  `ZDICT_trainFromBuffer_fastCover()`: the segments made of the strings most frequent in all the samples, rather than
+  the last samples concatenated. The more samples the better, about 100 times the dictionary size. `matchLength` and
+  `segmentLength` are zstd's `d` and `k`.
 
 - **Native equivalents:** `LZ4Dictionary` is `LZ4F_createCDict()`. Frames are byte-identical to
   `LZ4F_compressFrame_usingCDict()`, and blocks to `LZ4_loadDictSlow()` then `LZ4_compress_fast_continue()`.
@@ -202,6 +209,7 @@ What is ported:
 | `LZ4F_decompress_usingDict` | `Decompress(..., dictionary)` | all decoders |
 | `LZ4_loadDictSlow` + `LZ4_compress_fast_continue` | `LZ4Codec.Compress(src, dst, dictionary)` | |
 | `LZ4_decompress_safe_usingDict` | `LZ4Codec.Decompress(src, dst, dictionary)` | external dictionary mode, or prefix when it precedes dst |
+| zstd's `ZDICT_trainFromBuffer_fastCover` | `LZ4Dictionary.Train` | raw content only, without the zstd header and entropy tables |
 
 Not ported (yet):
 - the incremental `LZ4F_compressUpdate()` API, whose output depends on how the input is split, and its raw
