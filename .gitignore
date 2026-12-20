@@ -363,6 +363,3 @@ MigrationBackup/
 FodyWeavers.xsd
 # BenchmarkDotNet
 BenchmarkDotNet.Artifacts/
-
-# Local index and config of grepai, the semantic code search tool
-.grepai/
